@@ -28,7 +28,7 @@
 # below is Debian bookworm (glibc 2.36), the same pinned base as the piri and
 # claude-code runners; `danso --version` in the final stage proves it loads.
 
-FROM node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS danso-verify
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS danso-verify
 
 ARG DANSO_VERSION=0.1.0
 ARG DANSO_TARGET=x86_64-unknown-linux-gnu
@@ -66,7 +66,7 @@ RUN set -eu; \
     grep '^Trusted comment: ' /danso/minisign-verify.txt | sed 's/^Trusted comment: /trusted_comment=/'; \
   } > /danso/out/danso-release.txt
 
-FROM node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
 
 ARG DANSO_VERSION=0.1.0
 ARG GH_VERSION=2.93.0
