@@ -165,12 +165,16 @@ export function isLineCeilingScope(relPath) {
   return bucket !== 'test' && bucket !== 'generated' && bucket !== 'archive';
 }
 
-/** Line count with `wc -l` semantics plus an unterminated last line. Pure. */
+/**
+ * Line count with `wc -l` semantics plus an unterminated last line. CRLF counts
+ * once and a lone CR counts as a line break too, so CR-only files cannot pass
+ * as one long line (#2619 review). Pure.
+ */
 export function countLines(text) {
   const s = String(text);
   if (s.length === 0) return 0;
-  const newlines = s.split('\n').length - 1;
-  return s.endsWith('\n') ? newlines : newlines + 1;
+  const breaks = (s.match(/\r\n|\r|\n/g) ?? []).length;
+  return /[\r\n]$/.test(s) ? breaks : breaks + 1;
 }
 
 /** Tracked in-scope files with their line counts, sorted by path. */
@@ -437,20 +441,32 @@ async function main() {
   const manifest = parseJson(FLOOR_MANIFEST_REL);
   const args = process.argv.slice(2);
   const lowerCeilings = args.includes(LOWER_FILE_CEILINGS_FLAG);
-  const scopeArgs = args.filter((arg) => arg !== LOWER_FILE_CEILINGS_FLAG);
+  // Validate the arguments before anything can write the manifest (#2619 review).
+  let asyncSafetyScope = [];
+  let scopeError = null;
+  try {
+    asyncSafetyScope = parseAsyncSafetyScope(args.filter((arg) => arg !== LOWER_FILE_CEILINGS_FLAG));
+  } catch (error) {
+    scopeError = error;
+  }
 
-  let lineCounts = [];
+  // null = counting failed. Then nothing is lowered or written and the ceilings
+  // are not evaluated against an empty list: an empty count would drop every
+  // entry, so the failure alone is reported (#2619 review).
+  let lineCounts = null;
   try {
     lineCounts = collectFileLineCounts(process.cwd());
   } catch (error) {
     fail(`file line counting failed closed: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (lowerCeilings && manifest) {
+  if (lowerCeilings && (scopeError || !manifest || lineCounts === null)) {
+    fail(`${LOWER_FILE_CEILINGS_FLAG} wrote nothing: the arguments, the manifest or the line count is invalid`);
+  } else if (lowerCeilings) {
     try {
       const { ceilings, changes } = lowerFileLineCeilings(lineCounts, manifest);
       if (changes.length > 0) {
         manifest.floors.fileLineCeilings.ceilings = ceilings;
-        manifest.floors.fileLineCeilings.measuredAt = new Date().toISOString().slice(0, 10);
+        manifest.floors.fileLineCeilings.measuredAt = new Date().toISOString().slice(0, 10); // UTC date
         fs.writeFileSync(
           path.join(process.cwd(), FLOOR_MANIFEST_REL),
           `${JSON.stringify(manifest, null, 2)}\n`,
@@ -462,14 +478,16 @@ async function main() {
       fail(`${LOWER_FILE_CEILINGS_FLAG} failed closed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  const lineEvaluation = evaluateFileLineCeilings(lineCounts, manifest);
-  const lineFloor = manifest?.floors?.fileLineCeilings;
-  console.log(
-    `source quality floor: file-line-ceilings newFileMax=${lineFloor?.newFileMax ?? '?'} ` +
-      `pinned=${Object.keys(lineFloor?.ceilings ?? {}).length} files=${lineCounts.length}`,
-  );
-  for (const message of lineEvaluation.failures) fail(message);
-  for (const note of lineEvaluation.notes) console.log(`  ${note}`);
+  if (lineCounts !== null) {
+    const lineEvaluation = evaluateFileLineCeilings(lineCounts, manifest);
+    const lineFloor = manifest?.floors?.fileLineCeilings;
+    console.log(
+      `source quality floor: file-line-ceilings newFileMax=${lineFloor?.newFileMax ?? '?'} ` +
+        `pinned=${Object.keys(lineFloor?.ceilings ?? {}).length} files=${lineCounts.length}`,
+    );
+    for (const message of lineEvaluation.failures) fail(message);
+    for (const note of lineEvaluation.notes) console.log(`  ${note}`);
+  }
 
   const { measured, offenders } = collectMeasured(process.cwd());
   const floorMax = manifest?.floors?.unsafeSuppressions?.max;
@@ -482,9 +500,8 @@ async function main() {
   for (const o of offenders) console.log(`  ${o.file}: ${o.count} unsafe suppression(s)`);
 
   let floatingPromises = [];
-  let asyncSafetyScope = [];
   try {
-    asyncSafetyScope = parseAsyncSafetyScope(scopeArgs);
+    if (scopeError) throw scopeError;
     floatingPromises = await collectFloatingPromisesParallel(process.cwd(), asyncSafetyScope);
   } catch (error) {
     fail(

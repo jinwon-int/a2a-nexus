@@ -40,7 +40,7 @@ import { basename, isAbsolute, join, relative, resolve, dirname } from 'node:pat
 import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DOCKER_SCRIPTS_PREFIX, deriveHandlerSupportFilenames } from './lib/handler-compat-files.mjs';
+import { DOCKER_SCRIPTS_PREFIX, deriveHandlerSupportFilenames, missingHandlerSupportCopies } from './lib/handler-compat-files.mjs';
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -1341,11 +1341,8 @@ guard('docker-handler-inclusion', () => {
   }
 
   const hasHandlerCopy = new RegExp(`COPY\\s+${DOCKER_SCRIPTS_PREFIX}(?:a2a-task-handler|openclaw-a2a-task-handler)\\.mjs`).test(dockerfileContent);
-  const missingSupportCopies = HANDLER_SUPPORT_FILENAMES.filter((filename) => {
-    const escaped = filename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return !new RegExp(`COPY\\s+${DOCKER_SCRIPTS_PREFIX}${escaped}`).test(dockerfileContent)
-      && !new RegExp(`cp\\s+${DOCKER_SCRIPTS_PREFIX}${escaped}\\s+\\./handlers/`).test(dockerfileContent);
-  });
+  // Each support module must be copied into handlers/; null (nothing derived) fails closed like Guard 2b.
+  const missingSupportCopies = missingHandlerSupportCopies(dockerfileContent, HANDLER_SUPPORT_FILENAMES) ?? ['<none derived>'];
   const hasHandlersDir = /handlers\//.test(dockerfileContent) || /mkdir.*handlers/i.test(dockerfileContent);
 
   if ((!hasHandlerCopy && !hasHandlersDir) || missingSupportCopies.length > 0) {

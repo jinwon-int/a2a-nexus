@@ -6,7 +6,7 @@ import { join, resolve, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { __test as handlerInternals } from './a2a-task-handler.mjs';
-import { deriveHandlerSupportFilenames, relativeImportSpecifiers } from './lib/handler-compat-files.mjs';
+import { deriveHandlerSupportFilenames, missingHandlerSupportCopies, relativeImportSpecifiers } from './lib/handler-compat-files.mjs';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const guardPath = join(testDir, 'worker-artifact-rollout-guard.mjs');
@@ -1064,8 +1064,13 @@ test('deployed guard fails closed when patch PR metadata support module is missi
   assert.notEqual(result.status, 0);
   const output = JSON.parse(result.stdout);
   assert.equal(output.ok, false);
-  assert.match(JSON.stringify(output.results), /lib\/patch-pr-metadata\.mjs/);
-  assert.equal(output.results.some((r) => r.guard === 'handler-support-compat-path' && r.ok === false), true);
+  // The failed entries name the missing file; requiredFiles alone would always match.
+  const support = output.results.find((r) => r.guard === 'handler-support-compat-path');
+  assert.equal(support?.ok, false);
+  assert.deepEqual(
+    support.detail.failed.map((entry) => entry.detail?.compatPath?.replace(/\\/g, '/').split('/handlers/')[1]),
+    ['lib/patch-pr-metadata.mjs'],
+  );
 });
 
 // #2622: the support list is derived from the import graph of the files that
@@ -1106,7 +1111,7 @@ test('docker check passes on the repository Dockerfile with the support list der
     assert.ok(supportFiles.includes(required), `${required} missing from derived support list ${JSON.stringify(supportFiles)}`);
   }
   assert.ok(supportFiles.includes('lib/patch-pr-metadata.mjs'));
-  assert.ok(supportFiles.includes('finalizer-tool-policy.mjs'), 'transitive import of the hermes bridge');
+  assert.ok(supportFiles.includes('finalizer-tool-policy.mjs'), 'imported by the hermes bridge entry, not by the handler');
   assert.equal(supportFiles.some((file) => file.startsWith('../') || file.startsWith('dist/')), false);
 });
 
@@ -1160,7 +1165,7 @@ test('deriveHandlerSupportFilenames follows the closure per root and skips impor
       'lib/not-yet-written.mjs',
       'worker-model-policy.mjs',
     ]);
-    // The deployed root adds what its own handler needs; the same root twice is read once.
+    // The deployed root adds what its own handler needs; a duplicated root adds no entries.
     assert.deepEqual(deriveHandlerSupportFilenames([repoScripts, deployedScripts, repoScripts]), [
       'finalizer-tool-policy.mjs',
       'lib/budget.mjs',
@@ -1174,4 +1179,46 @@ test('deriveHandlerSupportFilenames follows the closure per root and skips impor
     rmSync(repoScripts, { recursive: true, force: true });
     rmSync(deployedScripts, { recursive: true, force: true });
   }
+});
+
+// #2622 review: a support module counts only when it is copied into handlers/.
+test('missingHandlerSupportCopies requires a handlers/ destination for every support module (#2622)', () => {
+  const dockerfile = readFileSync(join(testDir, '..', 'Dockerfile'), 'utf8');
+  const supportFiles = deriveHandlerSupportFilenames([testDir]);
+  assert.deepEqual(missingHandlerSupportCopies(dockerfile, supportFiles), []);
+  // Root-level modules also have a COPY to the scripts path; that copy must not
+  // stand in for the handlers/ one.
+  for (const filename of ['worker-model-policy.mjs', 'finalizer-tool-policy.mjs', 'lib/patch-pr-metadata.mjs']) {
+    const withoutHandlersCopy = dockerfile
+      .split('\n')
+      .filter((line) => !line.includes(`cp packages/broker/scripts/${filename} ./handlers/`))
+      .join('\n');
+    assert.notEqual(withoutHandlersCopy, dockerfile, `fixture line for ${filename} not found`);
+    assert.deepEqual(missingHandlerSupportCopies(withoutHandlersCopy, supportFiles), [filename]);
+  }
+});
+
+test('missingHandlerSupportCopies accepts both path forms and rejects wrong or commented copies (#2622)', () => {
+  const files = ['worker-model-policy.mjs', 'lib/x.mjs'];
+  const accepted = [
+    'RUN cp scripts/worker-model-policy.mjs ./handlers/worker-model-policy.mjs && cp scripts/lib/x.mjs ./handlers/lib/x.mjs',
+    'COPY scripts/worker-model-policy.mjs ./handlers/\nCOPY --chown=node:node packages/broker/scripts/lib/x.mjs handlers/lib/',
+    'RUN mkdir -p handlers/lib \\\n  && cp -p packages/broker/scripts/worker-model-policy.mjs /app/handlers/worker-model-policy.mjs \\\n  && cp packages/broker/scripts/lib/x.mjs ./handlers/lib/x.mjs',
+  ];
+  for (const text of accepted) assert.deepEqual(missingHandlerSupportCopies(text, files), [], text);
+  const rejected = [
+    // scripts path only
+    ['COPY packages/broker/scripts/worker-model-policy.mjs ./packages/broker/scripts/worker-model-policy.mjs\nRUN cp scripts/lib/x.mjs ./handlers/lib/x.mjs', ['worker-model-policy.mjs']],
+    // wrong handlers/ destination (lib/ dropped)
+    ['RUN cp scripts/worker-model-policy.mjs ./handlers/ && cp scripts/lib/x.mjs ./handlers/x.mjs', ['lib/x.mjs']],
+    // commented-out line
+    ['# RUN cp scripts/worker-model-policy.mjs ./handlers/\nRUN cp scripts/lib/x.mjs ./handlers/lib/x.mjs', ['worker-model-policy.mjs']],
+    // suffix variant of the source file
+    ['RUN cp scripts/worker-model-policy.mjs.bak ./handlers/worker-model-policy.mjs && cp scripts/lib/x.mjs ./handlers/lib/', ['worker-model-policy.mjs']],
+    // another package's scripts directory
+    ['RUN cp packages/other/scripts/worker-model-policy.mjs ./handlers/ && cp scripts/lib/x.mjs ./handlers/lib/', ['worker-model-policy.mjs']],
+  ];
+  for (const [text, missing] of rejected) assert.deepEqual(missingHandlerSupportCopies(text, files), missing, text);
+  // Nothing derived: null, so the guard fails closed instead of passing vacuously.
+  assert.equal(missingHandlerSupportCopies('RUN cp scripts/a.mjs ./handlers/', []), null);
 });

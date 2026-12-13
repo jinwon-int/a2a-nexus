@@ -577,7 +577,7 @@
       "consumer": "pr-gate",
       "retirement": "keep",
       "retirementCondition": "Retire only when a narrower owner-scoped gate demonstrably covers the same invariant; no removal while it runs on the default release-gate path.",
-      "note": "#1506 enforced source-quality floor: unsafe TypeScript suppressions in the source bucket may only ratchet down. Deterministic and behavior-neutral; keep on the ordinary release-gate path.",
+      "note": "#1506 enforced source-quality floor: unsafe TypeScript suppressions in the source bucket may only ratchet down. #2619 adds file line ceilings: production code may not exceed newFileMax lines and pinned files may not grow. Deterministic and behavior-neutral; keep on the ordinary release-gate path.",
       "weightMs": 45000
     },
     {

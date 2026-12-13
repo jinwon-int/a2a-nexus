@@ -21,8 +21,45 @@ export const HANDLER_COMPAT_ENTRY_FILENAMES = Object.freeze([
 // context stays accepted.
 export const DOCKER_SCRIPTS_PREFIX = '(?:packages/broker/)?scripts/';
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Dockerfile text without comment lines, so a commented-out COPY or cp never counts. */
+export function stripDockerfileComments(text) {
+  return String(text).split(/\r?\n/).filter((line) => !/^\s*#/.test(line)).join('\n');
+}
+
+/**
+ * Support modules that the Dockerfile does not copy into the image's handlers/
+ * compat path. A module counts only when one COPY or cp instruction names it
+ * as the source (packages/broker/scripts/<file> or scripts/<file>) and names
+ * handlers/<file>, or the handlers/ directory that holds it, as the
+ * destination. A copy to the scripts path alone does not count: that is what
+ * let a missing handlers/ copy of a root-level module pass (#2622 review).
+ * Returns null for an empty support list so the caller fails closed instead of
+ * passing vacuously.
+ */
+export function missingHandlerSupportCopies(dockerfileText, supportFiles) {
+  if (!Array.isArray(supportFiles) || supportFiles.length === 0) return null;
+  const text = stripDockerfileComments(dockerfileText);
+  return supportFiles.filter((filename) => {
+    const file = escapeRegExp(filename);
+    const dir = escapeRegExp(filename.slice(0, filename.lastIndexOf('/') + 1));
+    const copy = new RegExp(
+      `(?:^|[\\s&;])(?:COPY(?:\\s+--\\S+)*|cp(?:\\s+-\\S+)*)\\s+${DOCKER_SCRIPTS_PREFIX}${file}\\s+` +
+        `(?:\\./|/app/)?handlers/(?:${file}|${dir})(?=\\s|$)`,
+      'm',
+    );
+    return !copy.test(text);
+  });
+}
+
 // Relative specifiers of static imports and re-exports, side-effect imports and
 // string-literal dynamic import() calls. Bare package specifiers are ignored.
+// This is a text scan, not a parser: an import-shaped line inside a comment or
+// string adds a requirement (the guard then fails loudly), and a dynamic
+// import() of a template literal or variable is not followed.
 const RELATIVE_IMPORT_RE =
   /\b(?:import|export)\s+(?:[^'";]*?\sfrom\s*)?['"](\.{1,2}\/[^'"]+)['"]|\bimport\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g;
 

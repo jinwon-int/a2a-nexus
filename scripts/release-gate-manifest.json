@@ -443,7 +443,7 @@
       "file": "scripts/check-source-quality-floors.test.mjs",
       "class": "gate",
       "round": null,
-      "note": "Tests for #1506 source-quality floor guard: bucket classifier, unsafe-suppression counter (@ts-ignore/@ts-nocheck/bare @ts-expect-error/eslint-disable), and fail-closed floor evaluation."
+      "note": "Tests for #1506 source-quality floor guard: bucket classifier, unsafe-suppression counter (@ts-ignore/@ts-nocheck/bare @ts-expect-error/eslint-disable), and fail-closed floor evaluation; #2619 file line ceilings (scope, counting, ratchet, no-write on failure)."
     },
     {
       "file": "scripts/nclex-content-pr-preset.test.mjs",
