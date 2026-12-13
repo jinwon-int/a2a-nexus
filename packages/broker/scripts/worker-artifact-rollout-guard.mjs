@@ -40,6 +40,7 @@ import { basename, isAbsolute, join, relative, resolve, dirname } from 'node:pat
 import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DOCKER_SCRIPTS_PREFIX, deriveHandlerSupportFilenames } from './lib/handler-compat-files.mjs';
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -57,20 +58,6 @@ const DEPLOYED_CHECK = process.argv.includes('--deployed') || process.argv.inclu
 
 const CANONICAL_HANDLER_FILENAME = 'a2a-task-handler.mjs';
 const LEGACY_HANDLER_FILENAME = '';
-const HANDLER_SUPPORT_FILENAMES = [
-  'worker-model-policy.mjs',
-  'lib/source-carriers.mjs',
-  'lib/retrieval-snapshot-carriers.mjs',
-  'lib/live-operation-adapter.mjs',
-  'lib/analysis-execution-telemetry.mjs',
-  'finalizer-tool-policy.mjs',
-  'lib/utf8-byte-budget.mjs',
-  'lib/jev-classifier.mjs',
-  'lib/jev-review-shadow.mjs',
-  'lib/jev-probe-observation.mjs',
-  'lib/analysis-source-bundle.mjs',
-  'lib/analysis-harness-fingerprint.mjs',
-];
 // #2461: these mirror the handler's bridge selection (a2a-task-handler.mjs
 // analysisBridgeCandidates / analysisBridgeCommand / hostPatchBridgeCommand).
 // Order is precedence. The parity test in worker-artifact-rollout-guard.test.mjs
@@ -104,6 +91,9 @@ const scriptsRoot = resolve(
 const distRoot = resolve(
   process.env.DIST_ROOT || (workerRoot ? join(workerRoot, 'dist') : join(brokerRoot, 'dist')),
 );
+
+// Handler support modules: the import closure of the handlers/ entry files (#2622).
+const HANDLER_SUPPORT_FILENAMES = deriveHandlerSupportFilenames([scriptDir, scriptsRoot]);
 
 function safeBasename(value) {
   if (typeof value !== 'string' || value.trim().length === 0) return null;
@@ -964,7 +954,7 @@ guard('handler-support-compat-path', () => {
     compatLabel: 'handlers support compat path',
   }));
   const failed = checks.filter((check) => !check.ok);
-  if (failed.length > 0) {
+  if (failed.length > 0 || checks.length === 0) { // no derivable support module also fails closed
     return fail('handler-support-compat-path', 'one or more handler support modules are missing or drifted in handlers/', {
       failed,
       requiredFiles: HANDLER_SUPPORT_FILENAMES,
@@ -1350,11 +1340,11 @@ guard('docker-handler-inclusion', () => {
     return fail('docker-handler-inclusion', `Dockerfile not found: ${dockerfilePath}`);
   }
 
-  const hasHandlerCopy = /COPY\s+scripts\/(?:a2a-task-handler|openclaw-a2a-task-handler)\.mjs/.test(dockerfileContent);
+  const hasHandlerCopy = new RegExp(`COPY\\s+${DOCKER_SCRIPTS_PREFIX}(?:a2a-task-handler|openclaw-a2a-task-handler)\\.mjs`).test(dockerfileContent);
   const missingSupportCopies = HANDLER_SUPPORT_FILENAMES.filter((filename) => {
     const escaped = filename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return !new RegExp(`COPY\\s+scripts/${escaped}`).test(dockerfileContent)
-      && !new RegExp(`cp\\s+scripts/${escaped}\\s+\\./handlers/`).test(dockerfileContent);
+    return !new RegExp(`COPY\\s+${DOCKER_SCRIPTS_PREFIX}${escaped}`).test(dockerfileContent)
+      && !new RegExp(`cp\\s+${DOCKER_SCRIPTS_PREFIX}${escaped}\\s+\\./handlers/`).test(dockerfileContent);
   });
   const hasHandlersDir = /handlers\//.test(dockerfileContent) || /mkdir.*handlers/i.test(dockerfileContent);
 
@@ -1497,9 +1487,9 @@ guard('docker-compat-path', () => {
 
   // Count handler copies via COPY or RUN cp to both scripts/ and handlers/ paths
   const copyMatches = dockerfileContent.match(
-    /COPY\s+scripts\/(?:a2a-task-handler|openclaw-a2a-task-handler)\.mjs/g,
+    new RegExp(`COPY\\s+${DOCKER_SCRIPTS_PREFIX}(?:a2a-task-handler|openclaw-a2a-task-handler)\\.mjs`, 'g'),
   ) || [];
-  const hasRunCopy = /RUN[\s\S]*cp\s+scripts\/(?:a2a-task-handler|openclaw-a2a-task-handler)\.mjs\s+\.\/handlers\//.test(dockerfileContent);
+  const hasRunCopy = new RegExp(`RUN[\\s\\S]*cp\\s+${DOCKER_SCRIPTS_PREFIX}(?:a2a-task-handler|openclaw-a2a-task-handler)\\.mjs\\s+\\./handlers/`).test(dockerfileContent);
   const hasHandlersMkdir = /mkdir.*handlers/i.test(dockerfileContent);
 
   const scriptsCopyCount = copyMatches.length;
@@ -1509,7 +1499,7 @@ guard('docker-compat-path', () => {
     return fail(
       'docker-compat-path',
       'Dockerfile does not copy handler to scripts/ path',
-      { hint: 'add COPY scripts/a2a-task-handler.mjs ./scripts/', dryRun: DRY_RUN },
+      { hint: 'add COPY packages/broker/scripts/a2a-task-handler.mjs ./packages/broker/scripts/', dryRun: DRY_RUN },
     );
   }
 
@@ -1518,7 +1508,7 @@ guard('docker-compat-path', () => {
       'docker-compat-path',
       'Dockerfile does not populate handlers/ compat path',
       {
-        hint: 'add RUN mkdir -p ./handlers && cp scripts/a2a-task-handler.mjs ./handlers/',
+        hint: 'add RUN mkdir -p ./handlers && cp packages/broker/scripts/a2a-task-handler.mjs ./handlers/',
         dryRun: DRY_RUN,
       },
     );

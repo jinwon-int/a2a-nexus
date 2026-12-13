@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { __test as handlerInternals } from './a2a-task-handler.mjs';
+import { deriveHandlerSupportFilenames, relativeImportSpecifiers } from './lib/handler-compat-files.mjs';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const guardPath = join(testDir, 'worker-artifact-rollout-guard.mjs');
@@ -76,6 +77,7 @@ export function probeObservationQuestions() { return []; }
 export function probeObservationState() { return ''; }
 `;
 const analysisHarnessFingerprintSource = `export const HARNESS_FINGERPRINT_VERSION = 'test';\n`;
+const patchPrMetadataSource = `export function normalizePatchTitle(title) { return String(title ?? ''); }\n`;
 const analysisSourceBundleSource = `
 export function normalizePromptViewTelemetry() { return undefined; }
 `;
@@ -123,6 +125,8 @@ function makeWorkerRoot({
     compatAnalysisSourceBundle: join(handlers, 'lib', 'analysis-source-bundle.mjs'),
     sourceAnalysisHarnessFingerprint: join(scripts, 'lib', 'analysis-harness-fingerprint.mjs'),
     compatAnalysisHarnessFingerprint: join(handlers, 'lib', 'analysis-harness-fingerprint.mjs'),
+    sourcePatchPrMetadata: join(scripts, 'lib', 'patch-pr-metadata.mjs'),
+    compatPatchPrMetadata: join(handlers, 'lib', 'patch-pr-metadata.mjs'),
     sourceBridge: join(scripts, 'hermes-a2a-analysis-bridge.mjs'),
     compatBridge: join(handlers, 'hermes-a2a-analysis-bridge.mjs'),
     sourceOnlyBridge: join(scripts, 'source-only-local-analysis-bridge.mjs'),
@@ -154,6 +158,8 @@ function makeWorkerRoot({
   writeFileSync(files.compatAnalysisSourceBundle, analysisSourceBundleSource);
   writeFileSync(files.sourceAnalysisHarnessFingerprint, analysisHarnessFingerprintSource);
   writeFileSync(files.compatAnalysisHarnessFingerprint, analysisHarnessFingerprintSource);
+  writeFileSync(files.sourcePatchPrMetadata, patchPrMetadataSource);
+  writeFileSync(files.compatPatchPrMetadata, patchPrMetadataSource);
   writeFileSync(files.sourceBridge, 'bridge-ok\n');
   writeFileSync(files.compatBridge, bridgeHandlersContent);
   writeFileSync(files.sourceOnlyBridge, 'source-only-bridge-ok\n');
@@ -1049,4 +1055,123 @@ test('a missing script bridge reports status missing (#2463)', () => {
   const result = runGuard(root, { A2A_HERMES_ANALYSIS_BIN: join(root, 'scripts', 'absent-a2a-analysis-bridge.mjs') });
   assert.notEqual(result.status, 0);
   assert.equal(bridgeGuardResult(result).detail.failed[0].status, 'missing');
+});
+
+test('deployed guard fails closed when patch PR metadata support module is missing from handlers compat path (#2622)', () => {
+  const { root, files } = makeWorkerRoot();
+  rmSync(files.compatPatchPrMetadata);
+  const result = runGuard(root);
+  assert.notEqual(result.status, 0);
+  const output = JSON.parse(result.stdout);
+  assert.equal(output.ok, false);
+  assert.match(JSON.stringify(output.results), /lib\/patch-pr-metadata\.mjs/);
+  assert.equal(output.results.some((r) => r.guard === 'handler-support-compat-path' && r.ok === false), true);
+});
+
+// #2622: the support list is derived from the import graph of the files that
+// are deployed to handlers/, and --docker-check runs against the monorepo
+// Dockerfile. A new relative import in the handler or the hermes bridge that is
+// not copied into the image's handlers/ path fails this test in CI.
+function directRelativeImports(file) {
+  const source = readFileSync(join(testDir, file), 'utf8');
+  const specifiers = [...source.matchAll(/\bfrom\s*['"](\.\/[^'"]+)['"]/g)].map((match) => match[1]);
+  return specifiers.map((specifier) => join(dirname(file), specifier).replace(/\\/g, '/'));
+}
+
+function runRepositoryDockerCheck() {
+  const childEnv = { ...process.env };
+  for (const key of ['A2A_WORKER_ROOT', 'WORKER_ROOT', 'HANDLERS_ROOT', 'SCRIPTS_ROOT', 'DIST_ROOT']) delete childEnv[key];
+  const result = spawnSync(process.execPath, [guardPath, '--docker-check', '--json'], {
+    cwd: resolve(testDir, '..'),
+    env: childEnv,
+    encoding: 'utf8',
+  });
+  const jsonStart = result.stdout.indexOf('{');
+  assert.notEqual(jsonStart, -1, result.stderr || result.stdout);
+  return JSON.parse(result.stdout.slice(jsonStart));
+}
+
+test('docker check passes on the repository Dockerfile with the support list derived from handler imports (#2622)', () => {
+  const output = runRepositoryDockerCheck();
+  const inclusion = output.results.find((r) => r.guard === 'docker-handler-inclusion');
+  const compat = output.results.find((r) => r.guard === 'docker-compat-path');
+  assert.equal(compat?.ok, true, JSON.stringify(compat));
+  assert.equal(inclusion?.ok, true, JSON.stringify(inclusion));
+  const supportFiles = inclusion.detail.supportFiles;
+  assert.deepEqual(supportFiles, [...supportFiles].sort());
+  for (const required of [
+    ...directRelativeImports('a2a-task-handler.mjs'),
+    ...directRelativeImports('hermes-a2a-analysis-bridge.mjs'),
+  ]) {
+    assert.ok(supportFiles.includes(required), `${required} missing from derived support list ${JSON.stringify(supportFiles)}`);
+  }
+  assert.ok(supportFiles.includes('lib/patch-pr-metadata.mjs'));
+  assert.ok(supportFiles.includes('finalizer-tool-policy.mjs'), 'transitive import of the hermes bridge');
+  assert.equal(supportFiles.some((file) => file.startsWith('../') || file.startsWith('dist/')), false);
+});
+
+test('relativeImportSpecifiers reads static, re-export, side-effect and dynamic relative imports only (#2622)', () => {
+  const source = [
+    "import {",
+    "  a,",
+    "  b,",
+    "} from './multi-line.mjs';",
+    "import defaultThing from \"./default.mjs\";",
+    "import './side-effect.mjs';",
+    "export { c } from './re-export.mjs';",
+    "export * from '../outside.mjs';",
+    "const lazy = await import('./lazy.mjs');",
+    "import fs from 'node:fs';",
+    "import { x } from 'a2a-attestation';",
+    "const dynamicBare = await import('node:path');",
+  ].join('\n');
+  assert.deepEqual(relativeImportSpecifiers(source), [
+    './multi-line.mjs',
+    './default.mjs',
+    './side-effect.mjs',
+    './re-export.mjs',
+    '../outside.mjs',
+    './lazy.mjs',
+  ]);
+});
+
+test('deriveHandlerSupportFilenames follows the closure per root and skips imports that leave the root (#2622)', () => {
+  const repoScripts = mkdtempSync(join(tmpdir(), 'handler-closure-repo-'));
+  const deployedScripts = mkdtempSync(join(tmpdir(), 'handler-closure-deployed-'));
+  try {
+    mkdirSync(join(repoScripts, 'lib'));
+    writeFileSync(join(repoScripts, 'a2a-task-handler.mjs'), [
+      "import { p } from './worker-model-policy.mjs';",
+      "import { q } from './lib/carrier.mjs';",
+      "import { gate } from '../shared/gate.js';",
+      "import { h } from './hermes-a2a-analysis-bridge.mjs';",
+    ].join('\n'));
+    writeFileSync(join(repoScripts, 'worker-model-policy.mjs'), 'export const p = 1;\n');
+    writeFileSync(join(repoScripts, 'lib', 'carrier.mjs'), "import { r } from './budget.mjs';\nimport { s } from './not-yet-written.mjs';\n");
+    writeFileSync(join(repoScripts, 'lib', 'budget.mjs'), "import { q } from './carrier.mjs';\n");
+    writeFileSync(join(repoScripts, 'hermes-a2a-analysis-bridge.mjs'), "import { t } from './finalizer-tool-policy.mjs';\n");
+    writeFileSync(join(repoScripts, 'finalizer-tool-policy.mjs'), 'export const t = 1;\n');
+    writeFileSync(join(deployedScripts, 'a2a-task-handler.mjs'), "import { u } from './lib/newer-module.mjs';\n");
+
+    assert.deepEqual(deriveHandlerSupportFilenames([repoScripts]), [
+      'finalizer-tool-policy.mjs',
+      'lib/budget.mjs',
+      'lib/carrier.mjs',
+      'lib/not-yet-written.mjs',
+      'worker-model-policy.mjs',
+    ]);
+    // The deployed root adds what its own handler needs; the same root twice is read once.
+    assert.deepEqual(deriveHandlerSupportFilenames([repoScripts, deployedScripts, repoScripts]), [
+      'finalizer-tool-policy.mjs',
+      'lib/budget.mjs',
+      'lib/carrier.mjs',
+      'lib/newer-module.mjs',
+      'lib/not-yet-written.mjs',
+      'worker-model-policy.mjs',
+    ]);
+    assert.deepEqual(deriveHandlerSupportFilenames([join(repoScripts, 'absent')]), []);
+  } finally {
+    rmSync(repoScripts, { recursive: true, force: true });
+    rmSync(deployedScripts, { recursive: true, force: true });
+  }
 });
