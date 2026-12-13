@@ -26,6 +26,18 @@
  * docs/ops/source-quality-floors.json and only ever ratchets down as
  * suppressions are removed.
  *
+ * A third floor caps file length (#2619). The file-count budgets in
+ * check-script-budget.mjs make a new module expensive and leave growth of an
+ * existing one free, so features accrete in the largest files (core/broker.ts
+ * went from 2,138 to 6,540 lines after #1289 split it). Production code files
+ * under packages/<pkg>/src, packages/<pkg>/scripts and scripts/ may not exceed
+ * `newFileMax` lines unless they carry a ceiling entry, and a file with a
+ * ceiling may not grow past it. Shrinking is reported, not failed, so a fix
+ * that removes lines needs no manifest edit; `--lower-file-ceilings` rewrites
+ * the ceilings down to the measured counts and drops entries that are no
+ * longer needed. It never raises a ceiling or adds an entry — that stays a
+ * reviewed manual edit.
+ *
  * Safety: read-only counting. No repo import, release, publish, visibility,
  * live dispatch, restart, credential, DB, or Terminal ACK action is performed.
  */
@@ -137,6 +149,51 @@ export function collectMeasured(root) {
   return { measured, offenders };
 }
 
+export const LOWER_FILE_CEILINGS_FLAG = '--lower-file-ceilings';
+
+/**
+ * Pure scope test for the file line-ceiling floor: production code files
+ * (.ts/.mts/.cts/.mjs/.js/.cjs, no declarations) under packages/<pkg>/src,
+ * packages/<pkg>/scripts or scripts/, minus the test/generated/archive buckets
+ * of classifyFile.
+ */
+export function isLineCeilingScope(relPath) {
+  const p = String(relPath).replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!/^(packages\/[^/]+\/(src|scripts)|scripts)\//.test(p)) return false;
+  if (!/\.(ts|mts|cts|mjs|js|cjs)$/.test(p) || /\.d\.(ts|mts|cts)$/.test(p)) return false;
+  const bucket = classifyFile(p);
+  return bucket !== 'test' && bucket !== 'generated' && bucket !== 'archive';
+}
+
+/** Line count with `wc -l` semantics plus an unterminated last line. Pure. */
+export function countLines(text) {
+  const s = String(text);
+  if (s.length === 0) return 0;
+  const newlines = s.split('\n').length - 1;
+  return s.endsWith('\n') ? newlines : newlines + 1;
+}
+
+/** Tracked in-scope files with their line counts, sorted by path. */
+export function collectFileLineCounts(root) {
+  const realRoot = fs.realpathSync(root);
+  const resolveReal = createCachedRealpath();
+  const counts = [];
+  for (const rel of listTrackedPaths(root)) {
+    if (!isLineCeilingScope(rel)) continue;
+    const filePath = path.join(root, rel);
+    if (!fs.existsSync(filePath)) continue; // deleted in the working tree
+    const realRelative = path.relative(realRoot, resolveReal(filePath));
+    if (realRelative.startsWith(`..${path.sep}`) || path.isAbsolute(realRelative)) {
+      throw new Error(`${rel}: tracked code symlink resolves outside the repository`);
+    }
+    counts.push({
+      file: rel.replace(/\\/g, '/'),
+      lines: countLines(fs.readFileSync(filePath, 'utf8')),
+    });
+  }
+  return counts.sort((a, b) => a.file.localeCompare(b.file));
+}
+
 function packageProject(root, packageRel) {
   const packageRoot = path.join(root, packageRel);
   return { configPath: path.join(packageRoot, 'tsconfig.json'), packageRoot };
@@ -199,7 +256,8 @@ export function parseAsyncSafetyScope(args) {
     return [args[1]];
   }
   throw new Error(
-    `usage: check-source-quality-floors.mjs [--package <${ASYNC_SAFETY_PACKAGES.join('|')}>]`,
+    `usage: check-source-quality-floors.mjs [--package <${ASYNC_SAFETY_PACKAGES.join('|')}>] ` +
+      `[${LOWER_FILE_CEILINGS_FLAG}]`,
   );
 }
 
@@ -271,9 +329,148 @@ export function evaluateFloatingPromiseFloor(measured, manifest) {
   return { ok: failures.length === 0, failures };
 }
 
+function readLineCeilingFloor(manifest) {
+  const floor = manifest?.floors?.fileLineCeilings;
+  if (!floor || typeof floor !== 'object' || Array.isArray(floor)) {
+    return { error: 'floors.fileLineCeilings must be an object' };
+  }
+  const { newFileMax, ceilings } = floor;
+  if (!Number.isInteger(newFileMax) || newFileMax <= 0) {
+    return { error: 'floors.fileLineCeilings.newFileMax must be a positive integer' };
+  }
+  if (!ceilings || typeof ceilings !== 'object' || Array.isArray(ceilings)) {
+    return { error: 'floors.fileLineCeilings.ceilings must be an object of path -> line ceiling' };
+  }
+  return { newFileMax, ceilings };
+}
+
+/**
+ * Pure evaluation of the file line-ceiling floor (#2619). `counts` is the
+ * output of collectFileLineCounts. Growth past a ceiling, a new file over
+ * newFileMax, or a stale entry fails; a file below its ceiling only yields a
+ * note. Fails closed on a malformed manifest.
+ */
+export function evaluateFileLineCeilings(counts, manifest) {
+  const parsed = readLineCeilingFloor(manifest);
+  if (parsed.error) return { ok: false, failures: [parsed.error], notes: [] };
+  const { newFileMax, ceilings } = parsed;
+  const failures = [];
+  const notes = [];
+  for (const [file, ceiling] of Object.entries(ceilings)) {
+    if (!Number.isInteger(ceiling) || ceiling <= newFileMax) {
+      failures.push(
+        `${file}: ceiling must be an integer above newFileMax ${newFileMax} (got ${JSON.stringify(ceiling)})`,
+      );
+    }
+  }
+  const measured = new Map(counts.map(({ file, lines }) => [file, lines]));
+  for (const { file, lines } of counts) {
+    if (!Object.hasOwn(ceilings, file)) {
+      if (lines > newFileMax) {
+        failures.push(
+          `${file}: ${lines} lines exceeds newFileMax ${newFileMax}. Split it into smaller modules; ` +
+            `a ceiling entry in ${FLOOR_MANIFEST_REL} is for files that predate the floor (a2a-nexus#2619).`,
+        );
+      }
+      continue;
+    }
+    const ceiling = ceilings[file];
+    if (!Number.isInteger(ceiling)) continue; // already reported above
+    if (lines > ceiling) {
+      failures.push(
+        `${file}: ${lines} lines exceeds its ceiling ${ceiling} (+${lines - ceiling}). Move code out ` +
+          'into a module instead of growing this file. Raise the ceiling in ' +
+          `${FLOOR_MANIFEST_REL} only with a justification in the PR (a2a-nexus#2619).`,
+      );
+    } else if (lines <= newFileMax) {
+      failures.push(
+        `${file}: ${lines} lines is within newFileMax ${newFileMax}; drop its ceiling entry ` +
+          `(node scripts/check-source-quality-floors.mjs ${LOWER_FILE_CEILINGS_FLAG}).`,
+      );
+    } else if (lines < ceiling) {
+      notes.push(`${file}: ${lines}/${ceiling} lines, ${ceiling - lines} below its ceiling`);
+    }
+  }
+  for (const file of Object.keys(ceilings)) {
+    if (!measured.has(file)) {
+      failures.push(
+        `${file}: ceiling entry names a file that is not tracked in scope; remove the entry, ` +
+          'or rename it when the file moved (a2a-nexus#2619).',
+      );
+    }
+  }
+  return { ok: failures.length === 0, failures, notes };
+}
+
+/**
+ * Pure ratchet-down: every ceiling becomes min(ceiling, measured lines), and
+ * entries for missing files or files now within newFileMax are dropped. It
+ * never adds an entry or raises a ceiling. Returns the new ceilings (sorted by
+ * path) and the list of changes, or throws on a malformed manifest.
+ */
+export function lowerFileLineCeilings(counts, manifest) {
+  const parsed = readLineCeilingFloor(manifest);
+  if (parsed.error) throw new Error(parsed.error);
+  const { newFileMax, ceilings } = parsed;
+  const measured = new Map(counts.map(({ file, lines }) => [file, lines]));
+  const next = {};
+  const changes = [];
+  for (const file of Object.keys(ceilings).sort((a, b) => a.localeCompare(b))) {
+    const ceiling = ceilings[file];
+    const lines = measured.get(file);
+    if (lines === undefined) {
+      changes.push(`${file}: dropped (not tracked in scope)`);
+    } else if (lines <= newFileMax) {
+      changes.push(`${file}: dropped (${lines} lines is within newFileMax ${newFileMax})`);
+    } else if (Number.isInteger(ceiling) && lines < ceiling) {
+      next[file] = lines;
+      changes.push(`${file}: ${ceiling} -> ${lines}`);
+    } else {
+      next[file] = ceiling;
+    }
+  }
+  return { ceilings: next, changes };
+}
+
 async function main() {
   const { parseJson, fail, finish } = createDocCheckContext({ name: 'source quality floor guard' });
   const manifest = parseJson(FLOOR_MANIFEST_REL);
+  const args = process.argv.slice(2);
+  const lowerCeilings = args.includes(LOWER_FILE_CEILINGS_FLAG);
+  const scopeArgs = args.filter((arg) => arg !== LOWER_FILE_CEILINGS_FLAG);
+
+  let lineCounts = [];
+  try {
+    lineCounts = collectFileLineCounts(process.cwd());
+  } catch (error) {
+    fail(`file line counting failed closed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (lowerCeilings && manifest) {
+    try {
+      const { ceilings, changes } = lowerFileLineCeilings(lineCounts, manifest);
+      if (changes.length > 0) {
+        manifest.floors.fileLineCeilings.ceilings = ceilings;
+        manifest.floors.fileLineCeilings.measuredAt = new Date().toISOString().slice(0, 10);
+        fs.writeFileSync(
+          path.join(process.cwd(), FLOOR_MANIFEST_REL),
+          `${JSON.stringify(manifest, null, 2)}\n`,
+        );
+      }
+      console.log(`file line ceilings lowered: ${changes.length} change(s)`);
+      for (const change of changes) console.log(`  ${change}`);
+    } catch (error) {
+      fail(`${LOWER_FILE_CEILINGS_FLAG} failed closed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const lineEvaluation = evaluateFileLineCeilings(lineCounts, manifest);
+  const lineFloor = manifest?.floors?.fileLineCeilings;
+  console.log(
+    `source quality floor: file-line-ceilings newFileMax=${lineFloor?.newFileMax ?? '?'} ` +
+      `pinned=${Object.keys(lineFloor?.ceilings ?? {}).length} files=${lineCounts.length}`,
+  );
+  for (const message of lineEvaluation.failures) fail(message);
+  for (const note of lineEvaluation.notes) console.log(`  ${note}`);
+
   const { measured, offenders } = collectMeasured(process.cwd());
   const floorMax = manifest?.floors?.unsafeSuppressions?.max;
   console.log(
@@ -287,7 +484,7 @@ async function main() {
   let floatingPromises = [];
   let asyncSafetyScope = [];
   try {
-    asyncSafetyScope = parseAsyncSafetyScope(process.argv.slice(2));
+    asyncSafetyScope = parseAsyncSafetyScope(scopeArgs);
     floatingPromises = await collectFloatingPromisesParallel(process.cwd(), asyncSafetyScope);
   } catch (error) {
     fail(
