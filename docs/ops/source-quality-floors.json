@@ -52,7 +52,7 @@
         "packages/broker/src/core/broker.ts": 4054,
         "packages/broker/src/core/completion/round-result-collector.ts": 1779,
         "packages/broker/src/core/completion/terminal-event-outbox.ts": 1688,
-        "packages/broker/src/core/store/store.ts": 2733,
+        "packages/broker/src/core/store/store.ts": 2717,
         "packages/broker/src/core/transport/request-security.ts": 1590,
         "packages/broker/src/core/types.ts": 1808,
         "packages/broker/src/server.ts": 2556,
