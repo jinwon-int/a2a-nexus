@@ -12,6 +12,7 @@
 export * from "./agent-card-signing.js";
 export * from "./provenance.js";
 export * from "./finalizer-verdict-signature.js";
+export * from "./rfc3339-instant.js";
 export * from "./worker-subagent-budget-counter.js";
 export * from "./worker-subagent-evidence-assembly.js";
 export * from "./worker-subagent-orchestration-policy.js";

@@ -166,6 +166,22 @@ test("approvedAtValid / approvalNotExpired fail closed on unparseable input (#23
   assert.equal(approvalNotExpired("not-a-date", generatedAt), false);
 });
 
+test("approvedAtValid / approvalNotExpired reject instants without an explicit offset (#2630)", () => {
+  const generatedAt = "2026-10-10T10:00:00.000Z";
+  // Date.parse accepts these and reads them in the host time zone.
+  for (const approvedAt of ["2026-10-10T09:59:59", "Oct 10 2026", "2026/10/10 09:00"]) {
+    assert.equal(approvedAtValid(approvedAt, generatedAt), false, approvedAt);
+  }
+  for (const expiresAt of ["2026-10-11T10:00:00", "Oct 11 2026", "2026/10/11 10:00"]) {
+    assert.equal(approvalNotExpired(expiresAt, generatedAt), false, expiresAt);
+  }
+  assert.equal(approvedAtValid("2026-10-10T09:00:00.000Z", "2026-10-10T10:00:00"), false);
+  assert.equal(approvalNotExpired("2026-10-11T10:00:00.000Z", "2026-10-10T10:00:00"), false);
+  // An explicit non-UTC offset is fine.
+  assert.equal(approvedAtValid("2026-10-10T18:59:59+09:00", generatedAt), true);
+  assert.equal(approvalNotExpired("2026-10-10T19:00:01+09:00", generatedAt), true);
+});
+
 test("coversAll requires every entry, trims supplied, and never covers from empty (#2350 A7)", () => {
   assert.equal(coversAll(["a", "b"], ["b", " a "]), true);
   assert.equal(coversAll(["a", "b"], ["a"]), false);

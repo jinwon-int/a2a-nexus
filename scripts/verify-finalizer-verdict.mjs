@@ -28,7 +28,7 @@ import fs from "node:fs";
 import { X509Certificate } from "node:crypto";
 import { parseArgs } from "node:util";
 
-import { canonicalizeJson, verifyJwsSignature } from "./lib/a2a-offline-verify.mjs";
+import { canonicalizeJson, parseRfc3339Instant, verifyJwsSignature } from "./lib/a2a-offline-verify.mjs";
 
 export const VERDICT_SCHEMA = "a2a.finalizer.verdict.v1";
 export const CANONICALIZATION = "rfc8785-jcs-v1";
@@ -59,14 +59,22 @@ function pass(checks, id) { checks.push({ id, ok: true }); }
 function finalizerKeyLifecycleViolation(record, verdict) {
   if (record.status === "revoked") return `finalizer key '${verdict.finalizerKeyId}' is revoked`;
   if (record.notBefore !== undefined || record.expiresAt !== undefined) {
-    const producedMs = typeof verdict.producedAt === "string" ? Date.parse(verdict.producedAt) : NaN;
-    if (!Number.isFinite(producedMs)) {
-      return `verdict has no valid producedAt to check against key '${verdict.finalizerKeyId}' validity window (fail-closed)`;
+    // Strict RFC 3339 with an explicit offset (#2630). This CLI reads the
+    // keyring without a loader, so an unparseable bound must fail closed here:
+    // a NaN bound compares false and would otherwise pass the window.
+    const producedMs = parseRfc3339Instant(verdict.producedAt);
+    if (producedMs === undefined) {
+      return `verdict has no valid producedAt (RFC 3339 instant with offset) to check against key '${verdict.finalizerKeyId}' validity window (fail-closed)`;
     }
-    if (record.notBefore !== undefined && producedMs < Date.parse(record.notBefore)) {
+    const notBeforeMs = record.notBefore === undefined ? undefined : parseRfc3339Instant(record.notBefore);
+    const expiresAtMs = record.expiresAt === undefined ? undefined : parseRfc3339Instant(record.expiresAt);
+    if ((record.notBefore !== undefined && notBeforeMs === undefined) || (record.expiresAt !== undefined && expiresAtMs === undefined)) {
+      return `key '${verdict.finalizerKeyId}' validity window is not an RFC 3339 instant with offset (fail-closed)`;
+    }
+    if (notBeforeMs !== undefined && producedMs < notBeforeMs) {
       return `verdict producedAt is before key '${verdict.finalizerKeyId}' notBefore (outside validity window)`;
     }
-    if (record.expiresAt !== undefined && producedMs > Date.parse(record.expiresAt)) {
+    if (expiresAtMs !== undefined && producedMs > expiresAtMs) {
       return `verdict producedAt is after key '${verdict.finalizerKeyId}' expiresAt (outside validity window)`;
     }
   }
@@ -82,12 +90,12 @@ function freshnessViolation(verdict, { maxAgeSeconds, now } = {}) {
   if (!Number.isFinite(maxAgeSeconds) || maxAgeSeconds < 0) {
     return `invalid maxAgeSeconds '${maxAgeSeconds}' (expected non-negative seconds)`;
   }
-  const producedMs = typeof verdict.producedAt === "string" ? Date.parse(verdict.producedAt) : NaN;
-  if (!Number.isFinite(producedMs)) {
-    return "verdict has no valid producedAt for max-age freshness check (fail-closed)";
+  const producedMs = parseRfc3339Instant(verdict.producedAt);
+  if (producedMs === undefined) {
+    return "verdict has no valid producedAt (RFC 3339 instant with offset) for max-age freshness check (fail-closed)";
   }
-  const nowMs = now instanceof Date ? now.getTime() : (now === undefined ? Date.now() : Date.parse(String(now)));
-  if (!Number.isFinite(nowMs)) {
+  const nowMs = now instanceof Date ? now.getTime() : (now === undefined ? Date.now() : parseRfc3339Instant(String(now)));
+  if (nowMs === undefined || !Number.isFinite(nowMs)) {
     return `invalid freshness reference time '${now}'`;
   }
   const ageMs = nowMs - producedMs;
