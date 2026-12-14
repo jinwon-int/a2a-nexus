@@ -1984,6 +1984,7 @@ test("Hermes bridge keeps object list items and reports contractViolations inste
       risks: [{ risk: "lost evidence", likelihood: "low" }],
       recommendations: ["  keep strings as they are  "],
       evidenceRefs: ["docs/a.md:1", 42],
+      contractViolations: ["findings[7]: object"],
     } };
     writeFileSync(fakeHermesPath, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(JSON.stringify(analysis))});\n`);
     chmodSync(fakeHermesPath, 0o755);

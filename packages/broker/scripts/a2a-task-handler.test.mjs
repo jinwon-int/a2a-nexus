@@ -4838,15 +4838,17 @@ test("#2518 dockerRunnerExecutionTelemetry prefers the runner fields, falls back
 test("analysis bridge lists: the handler forwards the bridge's contractViolations and keeps object items as JSON text (#2617)", () => {
   const dir = mkdtempSync(join(tmpdir(), "a2a-analysis-contract-violations-"));
   const bin = join(dir, "fake-bridge.mjs");
-  // A new bridge already turned findings[0] into JSON text and reported it;
-  // risks[0] is still an object, as an older bridge build would send it.
+  // A new bridge already turned findings[0] into JSON text and reported it.
+  // risks[0] is still an object, as a bin that passes model JSON through
+  // would send it; risks[1] is the "[object Object]" text an older Claude
+  // bridge build leaves (a worker not yet redeployed).
   writeFileSync(bin, `#!/usr/bin/env node
 const response = {
   status: "done",
   summary: "object items reached the handler",
   findings: ['{"id":"F1","claim":"c"}'],
   contractViolations: ["findings[0]: object"],
-  risks: [{ risk: "lost evidence" }],
+  risks: [{ risk: "lost evidence" }, "[object Object]"],
   recommendations: ["continue"],
   evidenceRefs: ["#2617"],
   recoverySource: "state_db"
@@ -4882,11 +4884,10 @@ process.stdout.write(JSON.stringify({ text: JSON.stringify(response) }) + "\\n")
     const output = result.result.output;
     assert.equal(output.analysisStatus, "done", "a contract violation does not change the status");
     assert.deepEqual(output.findings, ['{"id":"F1","claim":"c"}']);
-    assert.deepEqual(output.risks, ['{"risk":"lost evidence"}']);
+    assert.deepEqual(output.risks, ['{"risk":"lost evidence"}', "[object Object]"]);
     assert.deepEqual(output.recommendations, ["continue"]);
     assert.deepEqual(output.evidenceRefs, ["#2617"]);
-    assert.deepEqual(output.contractViolations, ["findings[0]: object", "risks[0]: object"]);
-    assert.equal(JSON.stringify(output).includes("[object Object]"), false);
+    assert.deepEqual(output.contractViolations, ["findings[0]: object", "risks[0]: object", "risks[1]: object-text"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

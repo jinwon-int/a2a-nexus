@@ -807,15 +807,21 @@ change (the only tightening: a `succeeded` lane whose own marker says
   without a worker restart shows the old digest until the next start.
 - **Contract violations in the lists (#2617).** `findings`, `risks`,
   `recommendations` and `evidenceRefs` are string arrays; ask for them as
-  strings in the lane message. When a lane's model still returns another
-  shape (an object, an array, a number, a non-array field), every analysis
-  bridge and the task handler keep the item as its JSON text (capped at 4,000
-  characters; null items have none) instead of `"[object Object]"` or dropping
-  it, and the lane output carries `contractViolations`, for example
-  `["findings[1]: object", "risks: string"]`. The lane status is not changed:
-  read the violations, check whether the lane message asked for objects, and
-  decide whether the lane counts. Workers on a bridge build before this
-  change still lose those items silently.
+  strings in the lane message. When a lane's model still returns non-string
+  items (objects, arrays, numbers), every analysis bridge and the task handler
+  keep each item as its JSON text (capped at 4,000 characters; null items
+  have none) instead of `"[object Object]"` or dropping it, and the lane
+  output carries `contractViolations`, for example
+  `["findings[1]: object", "evidenceRefs[3]: number"]`. The index is the
+  position in the list the model returned. A list that is not an array at all
+  fails the Claude analysis and patch bridges' schema check
+  (`invalid Claude analysis JSON schema`, the lane fails); the Hermes, danso
+  and piri bridges keep it as one item and record `risks: string`. A lane
+  from a worker still on an older bridge build carries `"[object Object]"`
+  text; the handler records it as `findings[i]: object-text`. The lane status
+  is not changed and the finalizer gate does not read `contractViolations`
+  yet: read the violations, check whether the lane message asked for objects,
+  and decide whether the lane counts.
 - **Diversity.** The gate's `diversity` block measures pairwise line Jaccard
   over `findings ∪ risks ∪ recommendations` (whitespace-normalized sets) of the
   lanes that counted toward quorum: `n`, `n_distinct`, `mean_line_jaccard`,

@@ -146,6 +146,7 @@ test("normalizeAnalysisLists keeps non-string items as JSON text and records eac
     risks: [{ risk: "lost evidence", likelihood: "low" }],
     recommendations: ["  keep strings as they are  "],
     evidenceRefs: ["docs/a.md:1", 42],
+    contractViolations: ["findings[7]: object"],
   });
   assert.deepEqual(result, {
     findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
@@ -195,4 +196,25 @@ test("normalizeAnalysisLists forwards upstream violations first, deduplicated, a
     ["findings[1]: object", "findings[1]: object", 7, "  "],
   );
   assert.deepEqual(result.contractViolations, ["findings[1]: object", "risks[0]: object"]);
+});
+
+test("normalizeAnalysisLists records an older bridge's \"[object Object]\" text as object-text (#2617)", () => {
+  const result = normalizeAnalysisLists({ findings: ["[object Object]", "real finding"], risks: ["  [object Object] "] });
+  assert.deepEqual(result.findings, ["[object Object]", "real finding"], "the text is kept as it arrived");
+  assert.deepEqual(result.contractViolations, ["findings[0]: object-text", "risks[0]: object-text"]);
+});
+
+test("normalizeAnalysisLists takes only well-formed upstream entries (#2617)", () => {
+  const result = normalizeAnalysisLists({}, ["findings[2]: object", "... 4 more", "planted", "findings: drop table", "risks[0]: object; rm"]);
+  assert.deepEqual(result.contractViolations, ["findings[2]: object", "... 4 more"]);
+});
+
+test("normalizeAnalysisLists never splits a surrogate pair at the item cap (#2617)", () => {
+  const emoji = "\u{1F600}";
+  // JSON text '{"t":"' is 6 units, so the emoji's high surrogate sits at the cut.
+  const item = { t: `${"a".repeat(ANALYSIS_LIST_ITEM_MAX_CHARS - 8)}${emoji}tail` };
+  assert.equal(JSON.stringify(item).indexOf(emoji), ANALYSIS_LIST_ITEM_MAX_CHARS - 2);
+  const [text] = normalizeAnalysisLists({ findings: [item] }).findings;
+  assert.equal(/[\ud800-\udbff]…$/.test(text), false, "no lone high surrogate before the ellipsis");
+  assert.equal(text.endsWith("a…"), true);
 });

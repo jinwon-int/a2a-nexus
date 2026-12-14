@@ -3351,6 +3351,7 @@ test("patch bridge analysis mode keeps object list items and reports contractVio
     risks: [{ risk: "lost evidence", likelihood: "low" }],
     recommendations: ["  keep strings as they are  "],
     evidenceRefs: ["docs/a.md:1", 42],
+    contractViolations: ["findings[7]: object"],
   } });
   assert.deepEqual(pickLists(result), {
     findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
