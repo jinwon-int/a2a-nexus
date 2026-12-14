@@ -36,6 +36,7 @@ import type {
   SubmitValidationRequest,
   ValidationResult,
 } from "../types.js";
+import { commitMutation } from "../broker-mutation-commit.js";
 
 export interface ProposalWriteContext {
   requireProposal(id: string): ChangeProposal;
@@ -53,10 +54,6 @@ export interface ProposalWriteContext {
   persistState(): void;
   /** Optional (#2077 step 1) — see TaskTerminalContext.commitMutation. */
   commitMutation?<T>(fn: () => T): T;
-}
-
-function commitMutation<T>(context: ProposalWriteContext, fn: () => T): T {
-  return context.commitMutation ? context.commitMutation(fn) : fn();
 }
 
 export function normalizePolicyError(error: unknown): BrokerError {

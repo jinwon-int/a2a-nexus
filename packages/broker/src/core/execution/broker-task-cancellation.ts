@@ -20,6 +20,7 @@ import type {
   TaskRecord,
   TombstoneReason,
 } from "../types.js";
+import { commitMutation } from "../broker-mutation-commit.js";
 
 export interface TaskCancellationContext {
   tasks: ReadonlyMap<string, TaskRecord>;
@@ -52,10 +53,6 @@ export interface TaskCancellationContext {
    * the pre-cancel `claimedBy`, which cancellation clears.
    */
   stageTerminalSpend?(task: TaskRecord, attribution?: { claimant?: string }): void;
-}
-
-function commitMutation<T>(context: TaskCancellationContext, fn: () => T): T {
-  return context.commitMutation ? context.commitMutation(fn) : fn();
 }
 
 interface CancelTaskParams {

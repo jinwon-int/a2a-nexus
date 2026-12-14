@@ -20,6 +20,7 @@ import type {
   TaskInterruptDecisionType,
   TaskRecord,
 } from "../types.js";
+import { commitMutation } from "../broker-mutation-commit.js";
 
 /**
  * #2011 backstop grace: heartbeat progress reports older than
@@ -59,10 +60,6 @@ export interface TaskCheckpointContext {
    * contexts, in which case the callback runs inline with no batching.
    */
   commitMutation?<T>(fn: () => T): T;
-}
-
-function commitMutation<T>(context: TaskCheckpointContext, fn: () => T): T {
-  return context.commitMutation ? context.commitMutation(fn) : fn();
 }
 
 /**

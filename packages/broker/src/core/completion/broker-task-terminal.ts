@@ -43,6 +43,7 @@ import type {
   TombstoneReason,
   ValidationResult,
 } from "../types.js";
+import { commitMutation } from "../broker-mutation-commit.js";
 
 export interface TaskTerminalContext {
   tasks: ReadonlyMap<string, TaskRecord>;
@@ -105,10 +106,6 @@ export interface TaskTerminalContext {
    * contexts (no ledger).
    */
   stageLateSpend?(task: TaskRecord): void;
-}
-
-function commitMutation<T>(context: TaskTerminalContext, fn: () => T): T {
-  return context.commitMutation ? context.commitMutation(fn) : fn();
 }
 
 function uniqueTaskErrorHistory(history: TaskError[] | undefined, error: TaskError): TaskError[] {
