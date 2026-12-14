@@ -83,7 +83,7 @@ import {
   uniqueIds,
 } from "./broker-helpers.js";
 import { buildBrokerDashboard } from "./observability/broker-dashboard.js";
-import { projectBudgetAlert, projectPersistenceDegradedAlert, type Alert } from "./observability/alert-projection.js";
+import { projectPersistenceDegradedAlert, type Alert } from "./observability/alert-projection.js";
 import {
   addBrokerExchangeMessage,
   listBrokerExchangeMessages,
@@ -155,8 +155,6 @@ import type { FinalizerVerdictEnforcement } from "./completion/finalizer-verdict
 import type { FinalizerKeyring } from "a2a-attestation";
 import * as taskAdmission from "./dispatch/broker-task-admission.js";
 import type {
-  BudgetEnforcementState,
-  ClaimBudgetEvaluation,
   TaskAdmissionContext,
 } from "./dispatch/broker-task-admission.js";
 import * as staleTaskRequeue from "./claim/broker-stale-task-requeue.js";
@@ -250,12 +248,6 @@ import {
 } from "./broker-transition-guards.js";
 import { readExchange, readExchanges } from "./transport/broker-exchange-read.js";
 import {
-  BUDGET_DEFAULT_WARN_PCT,
-  BUDGET_ENFORCE_ACTIONS,
-  BUDGET_MAX_LIMIT_USD,
-  BUDGET_PERIODS,
-  BUDGET_SCOPE_ID_PATTERN,
-  BUDGET_SCOPE_TYPES,
   GOAL_ID_PATTERN,
   GOAL_OBJECTIVE_MAX_LENGTH,
   GOAL_TITLE_MAX_LENGTH,
@@ -263,7 +255,6 @@ import {
   goalRecordSchema,
   resolveBudgetEnforcementMode,
   resolveBudgetPeriodTimeZone,
-  spendLedgerPeriodComplete,
 } from "./store-schemas.js";
 import {
   resolveTerminalBriefParentOriginRoute,
@@ -285,6 +276,8 @@ import type {
   WorkerCapabilityCardRepository,
 } from "./claim/worker-capability-card.js";
 import { BrokerSpendLedger } from "./budget/broker-spend-ledger.js";
+import { BrokerBudgetControl } from "./budget/broker-budget-control.js";
+export type { QueuedListingBudgetDecision, QueuedListingBudgetFilter } from "./budget/broker-budget-control.js";
 import { InMemoryWorkerCapabilityCardRepository } from "./claim/worker-capability-card.js";
 import {
   deleteBrokerCapabilityProfile,
@@ -307,29 +300,18 @@ import type {
   A2AExchangeRequest,
   A2AExchangeState,
   BrokerDashboard,
-  BudgetEnforceAction,
-  BudgetEnforcementCounters,
-  BudgetEnforcementMode,
-  BudgetEvaluation,
-  BudgetListFilters,
-  BudgetRecord,
-  BudgetScopeType,
   ChangeProposal,
   CleanupDryRunPlan,
-  CreateBudgetRequest,
   CreateGoalRequest,
   CreateProposalRequest,
   CreateTaskRequest,
   GoalListFilters,
   GoalRecord,
-  GoalStatusEvent,
   ProposalActorRequest,
   ProposalDetails,
   ProposalListFilters,
   RegisterWorkerRequest,
-  SpendLateMeteringRecord,
   SpendLedgerCoverage,
-  SpendTopRow,
   SpendTotalsQuery,
   SpendTotalsResult,
   SubmitValidationRequest,
@@ -349,7 +331,6 @@ import type {
   TaskWakePlanResult,
   TaskWakeState,
   TaskLeaseStampV1,
-  UpdateBudgetRequest,
   ValidationResult,
   WorkerCapacitySummary,
   WorkerHeartbeatRequest,
@@ -423,136 +404,12 @@ const QUEUED_RESTORE_EXCEPT = ["budgets", "goals"] as const;
 const DEFAULT_GOAL_LIST_LIMIT = 1_000;
 /** #2499 slice 3b: at most one line per rate-limited log key per interval. */
 const RATE_LIMITED_LOG_INTERVAL_MS = 60_000;
-/** #2499 slice 3b-2: goal budgets evaluated per goal-limit sweep, and tasks checked per lost-late-metering pass. */
-const GOAL_BUDGET_SWEEP_LIMIT = 200;
-const LATE_METERING_PASS_LIMIT = 200;
-/** #2499 slice 4: failed restage saves of one task before the pass settles it anyway (with a log line). */
-const LATE_METERING_MAX_ATTEMPTS = 3;
-/**
- * #2499 slice 4: budgets evaluated per budget-alert sweep (one aggregate
- * each): changed budgets first, then round-robin by id. With the 10 000
- * budget load cap a full round takes 50 sweeps; the others keep their
- * previous result meanwhile.
- */
-const BUDGET_ALERT_SWEEP_LIMIT = 200;
 /**
  * #2520: budgets evaluated by the startup alert pass, before the server
  * listens (by id). Budgets past it stay queued and are evaluated first by
  * the next sweeps (BUDGET_ALERT_SWEEP_LIMIT each).
  */
 const BUDGET_ALERT_STARTUP_LIMIT = 1_000;
-/**
- * #2520: at most this share of a budget-alert sweep (at least one budget)
- * retries budgets whose last evaluation failed, oldest failure first; the
- * others failing stay in the round-robin.
- */
-const BUDGET_ALERT_RETRY_SHARE = 0.25;
-
-/** #2499 slice 3b: budgets loaded at startup (all of them; more refuses startup). */
-const BUDGET_LOAD_LIMIT = 10_000;
-/** #2499 slice 3b: default `listBudgets` bound. */
-const DEFAULT_BUDGET_LIST_LIMIT = 1_000;
-
-/**
- * #2499 slice 3b-2: per-call budget read state (period, enforcement, memoized
- * reads). `failed` remembers budget ids (and `cost:<worker>` probes) whose read
- * already failed in this call, so a listing counts a failure once per scope.
- */
-interface BudgetReadContext {
-  periodKey: string;
-  enforcement: { state: BudgetEnforcementState; failed: boolean };
-  memo: { evaluations: Map<string, BudgetEvaluation>; reportsCost: Map<string, boolean>; failed: Set<string> };
-}
-
-/** #2499 slice 3b-2: a read that already failed earlier in the same call (counted once; fail-open). */
-class MemoizedBudgetReadFailure extends Error {
-  constructor() {
-    super("budget read failed earlier in this call");
-  }
-}
-
-/** #2499 slice 3b-2: whether a stored budget row is the record a write produced (field by field). */
-function sameBudgetRecord(a: BudgetRecord, b: BudgetRecord): boolean {
-  return a.id === b.id
-    && a.scopeType === b.scopeType
-    && a.scopeId === b.scopeId
-    && a.period === b.period
-    // #2499 slice 4: a missing limit compares equal to a cleared one.
-    && (a.limitUsd ?? null) === (b.limitUsd ?? null)
-    && (a.limitTokens ?? null) === (b.limitTokens ?? null)
-    && a.warnPct === b.warnPct
-    && a.enforce === b.enforce
-    && a.createdBy === b.createdBy
-    && a.createdAt === b.createdAt;
-}
-
-/** #2499 slice 3b-2: one queued task's place in a worker listing. */
-export type QueuedListingBudgetDecision = "keep" | "omit" | "would_omit";
-
-/**
- * #2499 slice 3b-2: the worker queued-listing budget predicate
- * (InMemoryA2ABroker.createQueuedListingBudgetFilter). One instance per
- * listing: it memoizes the budget reads and the cost probe. `record` adds a
- * listing's result to the `listing` counters (`live`: one SSE event, which
- * does not replace `lastOmittedCount`).
- */
-export interface QueuedListingBudgetFilter {
-  decide(taskId: string): QueuedListingBudgetDecision;
-  record(counts: { omitted: number; wouldOmit: number; live?: boolean }): void;
-}
-
-/** #2499 slice 3b-2: the reason of the goal's latest transition into `budget_limited`. */
-function lastGoalLimitReason(goal: GoalRecord): GoalStatusEvent["reason"] | undefined {
-  for (let index = goal.history.length - 1; index >= 0; index -= 1) {
-    const event = goal.history[index]!;
-    if (event.to === "budget_limited") return event.reason;
-  }
-  return undefined;
-}
-
-function budgetScopeKey(scopeType: BudgetScopeType, scopeId: string, period: string): string {
-  return `${scopeType}\u0000${scopeId}\u0000${period}`;
-}
-
-/** The store surface budgets need (#2499 slice 3b): the SQLite store. */
-type BudgetCapableStore = Required<Pick<
-  BrokerStateStore,
-  | "readBudget"
-  | "listBudgets"
-  | "readSpendScopeUsage"
-  | "hasCostReportingSpend"
-  | "listTopSpendRows"
->>;
-
-function validateBudgetLimitUsd(value: unknown): number | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > BUDGET_MAX_LIMIT_USD) {
-    throw new BrokerError("bad_request", `limitUsd must be a finite number > 0 and <= ${BUDGET_MAX_LIMIT_USD}`);
-  }
-  return value;
-}
-
-function validateBudgetLimitTokens(value: unknown): number | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-    throw new BrokerError("bad_request", "limitTokens must be an integer > 0 and <= Number.MAX_SAFE_INTEGER");
-  }
-  return value;
-}
-
-function validateBudgetWarnPct(value: unknown): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 100) {
-    throw new BrokerError("bad_request", "warnPct must be an integer from 1 to 100");
-  }
-  return value;
-}
-
-function validateBudgetEnforce(value: unknown): BudgetEnforceAction {
-  if (typeof value !== "string" || !(BUDGET_ENFORCE_ACTIONS as readonly string[]).includes(value)) {
-    throw new BrokerError("bad_request", `enforce must be one of ${BUDGET_ENFORCE_ACTIONS.join(", ")}`);
-  }
-  return value as BudgetEnforceAction;
-}
 
 const DEFAULT_CHECKPOINT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
@@ -655,93 +512,14 @@ export class InMemoryA2ABroker {
   private readonly spendLedger: BrokerSpendLedger;
   /** #2499 slice 3b: last write time and suppressed count per rate-limited log line. */
   private readonly rateLimitedLogs = new Map<string, { lastAtMs: number; suppressed: number }>();
-  /** #2499 slice 3b: configured budget enforcement mode (startup only). */
-  private readonly budgetEnforcementMode: BudgetEnforcementMode;
-  /** #2499 slice 3b: every budget, by id and by scope key (loaded at startup; see loadBudgets). */
-  private readonly budgets = new Map<string, BudgetRecord>();
-  private readonly budgetIdsByScope = new Map<string, string>();
-  /**
-   * #2499 slice 3b: failed budget reads (fail-open), kept in memory for budget
-   * status. #2499 slice 3b-2: `consecutive` counts failures since the last
-   * successful budget read (reset by it); enforcement stays fail-open.
-   */
-  private budgetCheckFailures: { count: number; lastAt: string | null; consecutive: number } = {
-    count: 0,
-    lastAt: null,
-    consecutive: 0,
-  };
-  /** #2499 slice 3b-2: enforcement decisions since startup (in memory; `GET /budgets/status`). */
-  private readonly budgetCounters: BudgetEnforcementCounters = {
-    claims: { refusedTotal: 0, wouldRefuseTotal: 0, lastAt: null },
-    listing: { omittedTotal: 0, lastOmittedAt: null, lastOmittedCount: 0, wouldOmitTotal: 0 },
-    creates: { refusedTotal: 0, wouldRefuseTotal: 0, lastAt: null },
-    goals: { limitedTotal: 0, resumedTotal: 0, wouldLimitTotal: 0, lastAt: null },
-  };
-  /** #2499 slice 3b-2: last goal budget id the previous goal-limit sweep evaluated (undefined: start). */
-  private goalBudgetSweepCursor: string | undefined;
+  /** #2499 budgets: core/budget/broker-budget-control.ts (#2620 step 4). */
+  private readonly budgetControl: BrokerBudgetControl;
   /**
    * #2499 slice 3b-2: goals this broker transitioned (budget_limited and
    * back), served ahead of the goal table so a queued worker-thread write
    * cannot be read back stale. Only this process updates goals.
    */
   private readonly goalUpdates = new Map<string, GoalRecord>();
-  /**
-   * #2499 slice 3b-2: the lost-late-metering pass: the candidate ids of the
-   * current pass (a snapshot), the next index into it, and the tasks checked.
-   */
-  private lateMeteringKeys: string[] = [];
-  private lateMeteringIndex = 0;
-  private readonly lateMeteringSettled = new Set<string>();
-  /**
-   * #2499 slice 4: restaged tasks whose queued (worker-thread) save has not
-   * settled yet, and failed restage saves per task (settled after
-   * LATE_METERING_MAX_ATTEMPTS).
-   */
-  private readonly lateMeteringInFlight = new Set<string>();
-  private readonly lateMeteringAttempts = new Map<string, number>();
-  /** #2499 slice 4: keyset cursor of the not-`on` goal resume pass (undefined: start). */
-  private goalResumeCursor: { updatedAt: string; id: string } | undefined;
-  /**
-   * #2520: a goal may be budget-limited by a budget that is no longer in
-   * memory (a rolled-back or resynced goal-budget write, or a write that did
-   * not survive a restart). Set at startup and whenever a goal-scope budget
-   * leaves memory; cleared when a goal resume pass has walked every
-   * budget_limited goal (applyGoalBudgetLimits).
-   */
-  private goalBudgetOrphanCheck = true;
-  /** #2520: a resume in the current resume walk failed (the orphan check then stays set). */
-  private goalResumeWalkFailed = false;
-  /** #2499 slice 4: shadow would-limit decisions already counted, per goal, for `goalWouldLimitPeriod`. */
-  private goalWouldLimitPeriod: string | undefined;
-  private readonly goalWouldLimitCounted = new Set<string>();
-  /**
-   * #2499 slice 4: budget alerts. One entry per budget: the period it was
-   * evaluated for and its alert (null: below warn). Computed only by the
-   * stale-reaper sweep (and once at startup); getBudgetAlerts serves it to
-   * the alert projection from memory. `budgetAlertDirty` holds budgets
-   * written since their last evaluation (evaluated first).
-   * #2520: `budgetAlertFailed` holds budgets whose last evaluation failed,
-   * oldest failure first; at most BUDGET_ALERT_RETRY_SHARE of a sweep goes
-   * to them, so budgets that always fail cannot starve the others.
-   */
-  private readonly budgetAlertEntries = new Map<string, { periodKey: string; alert: Alert | null }>();
-  private readonly budgetAlertDirty = new Set<string>();
-  private readonly budgetAlertFailed = new Set<string>();
-  private budgetAlertCursor: string | undefined;
-  private budgetAlertIdsKey = "";
-  /**
-   * #2499 slice 4: bumped on every in-memory budget change (getBudgetRevision).
-   * #2520: also when the alert sweep sees a budget become exhausted or stop
-   * being exhausted.
-   */
-  private budgetRevision = 0;
-  /**
-   * #2499 slice 3b-2: the newest budget write per id (generation, its audit
-   * event, the record written), so a failed queued write's resync neither
-   * overwrites a newer queued change nor keeps the failed write's audit event.
-   */
-  private budgetWriteGeneration = 0;
-  private readonly budgetPendingWrites = new Map<string, Array<{ generation: number; auditEventId: string; record: BudgetRecord }>>();
   private readonly fastLaneSingleWorkerFinalize: boolean;
   private readonly workerHeartbeatPersistIntervalMs: number;
   private lastFullRetentionPersistAtMs = Date.now();
@@ -825,14 +603,29 @@ export class InMemoryA2ABroker {
       tasks: this.tasks,
       warnRateLimited: (key, payload) => this.warnRateLimited(key, payload),
     });
-    // #2499 slice 3b (decision 13): enforcement needs the spend ledger.
-    this.budgetEnforcementMode = resolveBudgetEnforcementMode(options.budgetEnforcementMode);
-    if (this.budgetEnforcementMode !== "off" && !this.hasSpendLedger()) {
-      throw new Error(
-        `A2A_BUDGET_ENFORCEMENT_MODE='${this.budgetEnforcementMode}' requires the spend ledger (SQLite state store); `
-          + "use off on this store",
-      );
-    }
+    // #2499 slice 3b (decision 13): the budget modules check that enforcement has
+    // the spend ledger, at this point and with the same message (#2620 step 4).
+    this.budgetControl = new BrokerBudgetControl(resolveBudgetEnforcementMode(options.budgetEnforcementMode), {
+      stateStore: this.stateStore,
+      pendingHot: this.pendingHot,
+      tasks: this.tasks,
+      goals: this.goals,
+      goalUpdates: this.goalUpdates,
+      auditEvents: this.auditEvents,
+      appendAuditEvent: (input) => this.appendAuditEvent(input),
+      commitMutation: (fn) => this.commitMutation(fn),
+      persistState: (change, options) => this.persistState(change, options),
+      getGoal: (goalId) => this.getGoal(goalId),
+      listGoals: (filters) => this.listGoals(filters),
+      goalStore: () => this.goalStore(),
+      getTask: (id) => this.getTask(id),
+      normalizeCreateTaskRequest: (request) => this.normalizeCreateTaskRequest(request),
+      hasSpendLedger: () => this.hasSpendLedger(),
+      budgetPeriodKey: (at) => this.budgetPeriodKey(at),
+      warnRateLimited: (key, payload) => this.warnRateLimited(key, payload),
+      queuedWriteSince: (before) => this.queuedWriteSince(before),
+      latestQueuedWrite: () => this.latestQueuedWrite(),
+    });
     this.fastLaneSingleWorkerFinalize = options.fastLaneSingleWorkerFinalize ?? false;
     this.workerHeartbeatPersistIntervalMs = Math.max(0, options.workerHeartbeatPersistIntervalMs ?? DEFAULT_WORKER_HEARTBEAT_PERSIST_INTERVAL_MS);
     this.retentionPolicy = normalizeBrokerRetentionPolicy(options.retention);
@@ -876,7 +669,7 @@ export class InMemoryA2ABroker {
     }
     this.applyRetentionPolicy();
     this.spendLedger.initializeSpendLedger();
-    this.loadBudgets();
+    this.budgetControl.loadBudgets();
     // #2499 slice 4: the budget alert set is computed once at startup,
     // before the server builds its operator alert differ, so a restart does
     // not re-open an alert that still holds (like every other alert kind).
@@ -1316,257 +1109,121 @@ export class InMemoryA2ABroker {
   }
 
   // --- Budgets (#2499 slice 3b) ------------------------------------------------
-  // SQLite only, like the spend ledger. Create/update/list plus the
-  // evaluator wiring. #2499 slice 3b-2: the claim-time refusal
-  // (assertClaimBudget), the queued-listing filter
-  // (filterQueuedListingForWorker), the create-time `pause` refusal
-  // (assertCreateBudget) and the goal budget limits (applyGoalBudgetLimits).
-  //
-  // The broker keeps every budget in memory (`budgets` by id, `budgetIdsByScope`
-  // by scope and period), loaded once at startup. That map is the duplicate
-  // check and the read source (routes, status, evaluator): the broker is
-  // single-threaded, so it cannot lag a queued write. Rows reach SQLite only
-  // through the save hints, in the same transaction as their audit event.
+  // Budget records, enforcement, goal limits, late metering and alerts live in
+  // core/budget/ (#2620 step 4): BrokerBudgetRecords (broker-budget-records.ts)
+  // and its subclass BrokerBudgetControl (broker-budget-control.ts). These
+  // delegators keep the public API and every call site unchanged.
 
-  /** The store's budget table and evaluator reads when it has them (SQLite), else undefined. */
-  private budgetStore(): BudgetCapableStore | undefined {
-    const store = this.stateStore;
-    if (
-      store?.readBudget && store.listBudgets
-      && store.readSpendScopeUsage && store.hasCostReportingSpend && store.listTopSpendRows && this.hasSpendLedger()
-    ) {
-      return store as BudgetCapableStore;
-    }
-    return undefined;
+  hasBudgets(...args: Parameters<BrokerBudgetControl["hasBudgets"]>) {
+    return this.budgetControl.hasBudgets(...args);
   }
 
-  /** Whether budgets are available (the SQLite store). */
-  hasBudgets(): boolean {
-    return this.budgetStore() !== undefined;
+  createBudget(...args: Parameters<BrokerBudgetControl["createBudget"]>) {
+    return this.budgetControl.createBudget(...args);
   }
 
-  private requireBudgetStore(): BudgetCapableStore {
-    const store = this.budgetStore();
-    if (!store) {
-      throw new BrokerError("unsupported_operation", "budgets require the SQLite state store (spend ledger)");
-    }
-    return store;
+  updateBudget(...args: Parameters<BrokerBudgetControl["updateBudget"]>) {
+    return this.budgetControl.updateBudget(...args);
   }
 
-  /**
-   * Once at construction: every budget row into memory. The table is
-   * bounded by operator writes; past BUDGET_LOAD_LIMIT rows startup is
-   * refused (the duplicate check and the evaluator need all of them). A read
-   * failure propagates: a broker that cannot see its budgets does not start.
-   */
-  private loadBudgets(): void {
-    const store = this.budgetStore();
-    if (!store) return;
-    const rows = store.listBudgets({ limit: BUDGET_LOAD_LIMIT + 1 });
-    if (rows.length > BUDGET_LOAD_LIMIT) {
-      throw new Error(`broker_budgets holds more than ${BUDGET_LOAD_LIMIT} budgets; the broker loads all of them at startup`);
-    }
-    for (const budget of rows) this.indexBudget(budget);
-    if (rows.length > 0) {
-      console.warn(JSON.stringify({ event: "broker.budget.loaded", count: rows.length }));
-    }
+  getBudgetWriteGeneration(...args: Parameters<BrokerBudgetControl["getBudgetWriteGeneration"]>) {
+    return this.budgetControl.getBudgetWriteGeneration(...args);
   }
 
-  private indexBudget(budget: BudgetRecord): void {
-    this.budgets.set(budget.id, budget);
-    this.budgetIdsByScope.set(budgetScopeKey(budget.scopeType, budget.scopeId, budget.period), budget.id);
-    // #2499 slice 4: re-evaluated first by the next alert sweep (#2520: a
-    // write also lifts it out of the capped failed retries).
-    this.budgetRevision += 1;
-    this.budgetAlertDirty.add(budget.id);
-    this.budgetAlertFailed.delete(budget.id);
+  reloadBudgetFromStore(...args: Parameters<BrokerBudgetControl["reloadBudgetFromStore"]>) {
+    return this.budgetControl.reloadBudgetFromStore(...args);
   }
 
-  private unindexBudget(id: string): void {
-    const budget = this.budgets.get(id);
-    if (!budget) return;
-    this.budgets.delete(id);
-    this.budgetRevision += 1;
-    // #2520: a goal this budget limited would otherwise stay budget_limited;
-    // the next resume pass walks every budget_limited goal from the start.
-    if (budget.scopeType === "goal") {
-      this.goalBudgetOrphanCheck = true;
-      this.goalResumeCursor = undefined;
-      this.goalResumeWalkFailed = false;
-    }
-    const key = budgetScopeKey(budget.scopeType, budget.scopeId, budget.period);
-    if (this.budgetIdsByScope.get(key) === id) this.budgetIdsByScope.delete(key);
+  getBudget(...args: Parameters<BrokerBudgetControl["getBudget"]>) {
+    return this.budgetControl.getBudget(...args);
   }
 
-  /**
-   * Create a monthly budget (operator write). Validation is `bad_request`
-   * (400, never trimmed); a goal scope must name an existing goal (404); a
-   * duplicate id or a second budget for the same (scope, period) is
-   * `invalid_transition` (409), checked against the in-memory map; a store
-   * without budgets is `unsupported_operation` (409). The row (staged in the
-   * save hints), its `budget.created` audit event and the persist run in one
-   * commitMutation, so they commit in one store transaction on both
-   * topologies; a throw undoes the map entry, the staged row and the
-   * in-memory audit event (SQLite rolls its rows back in process).
-   */
-  createBudget(request: CreateBudgetRequest): BudgetRecord {
-    if (!request || typeof request !== "object") throw new BrokerError("bad_request", "budget create requires an object");
-    if (request.id !== undefined && (typeof request.id !== "string" || !GOAL_ID_PATTERN.test(request.id))) {
-      throw new BrokerError("bad_request", `budget id must match ${GOAL_ID_PATTERN.source}`);
-    }
-    if (typeof request.scopeType !== "string" || !(BUDGET_SCOPE_TYPES as readonly string[]).includes(request.scopeType)) {
-      throw new BrokerError("bad_request", `scopeType must be one of ${BUDGET_SCOPE_TYPES.join(", ")}`);
-    }
-    // Goal scopes use the goal id pattern (and must exist); agent and lane
-    // scopes the pattern the ledger and the status/list filters accept.
-    const scopePattern = request.scopeType === "goal" ? GOAL_ID_PATTERN : BUDGET_SCOPE_ID_PATTERN;
-    if (typeof request.scopeId !== "string" || !scopePattern.test(request.scopeId)) {
-      throw new BrokerError("bad_request", `scopeId must match ${scopePattern.source}`);
-    }
-    if (typeof request.period !== "string" || !(BUDGET_PERIODS as readonly string[]).includes(request.period)) {
-      throw new BrokerError("bad_request", `period must be one of ${BUDGET_PERIODS.join(", ")}`);
-    }
-    if (typeof request.createdBy !== "string" || request.createdBy === "") {
-      throw new BrokerError("bad_request", "budget createdBy is required");
-    }
-    const limitUsd = validateBudgetLimitUsd(request.limitUsd);
-    const limitTokens = validateBudgetLimitTokens(request.limitTokens);
-    if (limitUsd === null && limitTokens === null) {
-      throw new BrokerError("bad_request", "a budget needs limitUsd, limitTokens, or both");
-    }
-    const warnPct = request.warnPct === undefined ? BUDGET_DEFAULT_WARN_PCT : validateBudgetWarnPct(request.warnPct);
-    const enforce = request.enforce === undefined ? "refuse" : validateBudgetEnforce(request.enforce);
-    this.requireBudgetStore();
-    if (request.scopeType === "goal" && !this.getGoal(request.scopeId)) {
-      throw new BrokerError("not_found", "goal not found", { goalId: request.scopeId });
-    }
-    const id = request.id ?? randomUUID();
-    if (this.budgets.has(id)) {
-      throw new BrokerError("invalid_transition", `budget '${id}' already exists`, { budgetId: id });
-    }
-    const existingId = this.budgetIdsByScope.get(budgetScopeKey(request.scopeType, request.scopeId, request.period));
-    if (existingId !== undefined) {
-      throw new BrokerError(
-        "invalid_transition",
-        `a ${request.period} budget for ${request.scopeType} '${request.scopeId}' already exists`,
-        { budgetId: existingId, scopeType: request.scopeType, scopeId: request.scopeId, period: request.period },
-      );
-    }
-    const budget: BudgetRecord = {
-      id,
-      scopeType: request.scopeType,
-      scopeId: request.scopeId,
-      period: request.period,
-      limitUsd,
-      limitTokens,
-      warnPct,
-      enforce,
-      createdBy: request.createdBy,
-      createdAt: isoNow(),
-    };
-    this.commitBudgetWrite("budget.created", budget, budget.createdBy, `${budget.scopeType}:${budget.scopeId}`);
-    return structuredClone(budget);
+  findBudgetForScope(...args: Parameters<BrokerBudgetControl["findBudgetForScope"]>) {
+    return this.budgetControl.findBudgetForScope(...args);
   }
 
-  /**
-   * Update a budget's limits, warn threshold or enforce action (operator
-   * write). An omitted field is unchanged; a null limit clears it, and the
-   * result must keep at least one limit (400). An update that changes no
-   * field (`{}`) is 400. Unknown id 404. Appends a `budget.updated` audit
-   * event (note: the changed field names), atomically with the row.
-   */
-  updateBudget(id: string, request: UpdateBudgetRequest): BudgetRecord {
-    if (typeof id !== "string" || !GOAL_ID_PATTERN.test(id)) {
-      throw new BrokerError("bad_request", `budget id must match ${GOAL_ID_PATTERN.source}`);
-    }
-    if (!request || typeof request !== "object" || Array.isArray(request)) {
-      throw new BrokerError("bad_request", "budget update requires an object");
-    }
-    if (typeof request.actorId !== "string" || request.actorId === "") {
-      throw new BrokerError("bad_request", "budget update actorId is required");
-    }
-    this.requireBudgetStore();
-    const existing = this.budgets.get(id);
-    if (!existing) throw new BrokerError("not_found", "budget not found", { budgetId: id });
-    const changed: string[] = [];
-    const next: BudgetRecord = { ...existing };
-    if (request.limitUsd !== undefined) {
-      next.limitUsd = validateBudgetLimitUsd(request.limitUsd);
-      changed.push("limitUsd");
-    }
-    if (request.limitTokens !== undefined) {
-      next.limitTokens = validateBudgetLimitTokens(request.limitTokens);
-      changed.push("limitTokens");
-    }
-    if (request.warnPct !== undefined) {
-      next.warnPct = validateBudgetWarnPct(request.warnPct);
-      changed.push("warnPct");
-    }
-    if (request.enforce !== undefined) {
-      next.enforce = validateBudgetEnforce(request.enforce);
-      changed.push("enforce");
-    }
-    if (changed.length === 0) throw new BrokerError("bad_request", "budget update changes nothing");
-    if (next.limitUsd === null && next.limitTokens === null) {
-      throw new BrokerError("bad_request", "a budget must keep at least one of limitUsd and limitTokens");
-    }
-    this.commitBudgetWrite("budget.updated", next, request.actorId, changed.join(","));
-    return structuredClone(next);
+  listBudgets(...args: Parameters<BrokerBudgetControl["listBudgets"]>) {
+    return this.budgetControl.listBudgets(...args);
   }
 
-  /**
-   * The map entry, the staged row, its audit event and the persist in one
-   * commitMutation. On a throw everything in memory is undone: the previous
-   * record (or none) is restored, the staged row is dropped, and the audit
-   * events this attempt added are removed (found by difference: with an
-   * audit repository the event is in the map before the repository write
-   * can throw).
-   */
-  private commitBudgetWrite(
-    action: "budget.created" | "budget.updated",
-    budget: BudgetRecord,
-    actorId: string,
-    note: string,
-  ): void {
-    const previous = this.budgets.get(budget.id);
-    // #2499 slice 3b-2: a row staged by an earlier write that has not been
-    // flushed yet is restored (not dropped) when this write rolls back.
-    const previousStaged = this.pendingHot.stagedBudget(budget.id);
-    const isThisAudit = (event: AuditEvent) =>
-      event.action === action && event.targetType === "budget" && event.targetId === budget.id;
-    const earlier = new Set([...this.auditEvents.values()].filter(isThisAudit).map((event) => event.id));
-    const writeBefore = this.latestQueuedWrite();
-    let auditEventId: string | undefined;
-    try {
-      this.commitMutation(() => {
-        this.indexBudget(budget);
-        this.pendingHot.stageBudget(budget);
-        auditEventId = this.appendAuditEvent({ actorId, action, targetType: "budget", targetId: budget.id, note }).id;
-        this.persistState();
-      });
-    } catch (error) {
-      this.unindexBudget(budget.id);
-      if (previous) this.indexBudget(previous);
-      this.pendingHot.unstageBudget(budget.id, previousStaged);
-      for (const [eventId, event] of this.auditEvents) {
-        if (isThisAudit(event) && !earlier.has(eventId)) this.auditEvents.delete(eventId);
-      }
-      throw error;
-    }
-    // #2499 slice 3b-2: every write still in the persistence queue is kept
-    // (oldest first) until its queued save settles; an in-process save is
-    // durable already, so nothing is kept.
-    this.budgetWriteGeneration += 1;
-    const generation = this.budgetWriteGeneration;
-    const queued = this.queuedWriteSince(writeBefore);
-    if (queued) {
-      const pending = this.budgetPendingWrites.get(budget.id) ?? [];
-      pending.push({ generation, auditEventId: auditEventId!, record: structuredClone(budget) });
-      this.budgetPendingWrites.set(budget.id, pending);
-      // A failed save keeps its entry for the route's resync.
-      queued.then(() => this.settleBudgetWrite(budget.id, generation), () => undefined);
-    }
+  getBudgetEnforcementMode(...args: Parameters<BrokerBudgetControl["getBudgetEnforcementMode"]>) {
+    return this.budgetControl.getBudgetEnforcementMode(...args);
   }
+
+  getBudgetEnforcement(...args: Parameters<BrokerBudgetControl["getBudgetEnforcement"]>) {
+    return this.budgetControl.getBudgetEnforcement(...args);
+  }
+
+  evaluateBudget(...args: Parameters<BrokerBudgetControl["evaluateBudget"]>) {
+    return this.budgetControl.evaluateBudget(...args);
+  }
+
+  listTopSpendRows(...args: Parameters<BrokerBudgetControl["listTopSpendRows"]>) {
+    return this.budgetControl.listTopSpendRows(...args);
+  }
+
+  getBudgetCheckFailures(...args: Parameters<BrokerBudgetControl["getBudgetCheckFailures"]>) {
+    return this.budgetControl.getBudgetCheckFailures(...args);
+  }
+
+  getBudgetEnforcementCounters(...args: Parameters<BrokerBudgetControl["getBudgetEnforcementCounters"]>) {
+    return this.budgetControl.getBudgetEnforcementCounters(...args);
+  }
+
+  evaluateClaimBudget(...args: Parameters<BrokerBudgetControl["evaluateClaimBudget"]>) {
+    return this.budgetControl.evaluateClaimBudget(...args);
+  }
+
+  assertClaimBudgetAllowed(...args: Parameters<BrokerBudgetControl["assertClaimBudgetAllowed"]>) {
+    return this.budgetControl.assertClaimBudgetAllowed(...args);
+  }
+
+  createQueuedListingBudgetFilter(...args: Parameters<BrokerBudgetControl["createQueuedListingBudgetFilter"]>) {
+    return this.budgetControl.createQueuedListingBudgetFilter(...args);
+  }
+
+  filterQueuedListingForWorker<T extends { id: string }>(workerId: string, items: readonly T[]): T[] {
+    return this.budgetControl.filterQueuedListingForWorker(workerId, items);
+  }
+
+  assertCreateBudgetAllowed(...args: Parameters<BrokerBudgetControl["assertCreateBudgetAllowed"]>) {
+    return this.budgetControl.assertCreateBudgetAllowed(...args);
+  }
+
+  applyGoalBudgetLimits(...args: Parameters<BrokerBudgetControl["applyGoalBudgetLimits"]>) {
+    return this.budgetControl.applyGoalBudgetLimits(...args);
+  }
+
+  restageLostLateMeterings(...args: Parameters<BrokerBudgetControl["restageLostLateMeterings"]>) {
+    return this.budgetControl.restageLostLateMeterings(...args);
+  }
+
+  evaluateBudgetAlerts(...args: Parameters<BrokerBudgetControl["evaluateBudgetAlerts"]>) {
+    return this.budgetControl.evaluateBudgetAlerts(...args);
+  }
+
+  getBudgetAlerts(...args: Parameters<BrokerBudgetControl["getBudgetAlerts"]>) {
+    return this.budgetControl.getBudgetAlerts(...args);
+  }
+
+  getBudgetRevision(...args: Parameters<BrokerBudgetControl["getBudgetRevision"]>) {
+    return this.budgetControl.getBudgetRevision(...args);
+  }
+
+  noteBudgetStatusReadFailure(...args: Parameters<BrokerBudgetControl["noteBudgetStatusReadFailure"]>) {
+    return this.budgetControl.noteBudgetStatusReadFailure(...args);
+  }
+
+  private assertClaimBudget(...args: Parameters<BrokerBudgetControl["assertClaimBudget"]>): void {
+    this.budgetControl.assertClaimBudget(...args);
+  }
+
+  private assertCreateBudget(...args: Parameters<BrokerBudgetControl["assertCreateBudget"]>): void {
+    this.budgetControl.assertCreateBudget(...args);
+  }
+
+  // Generic queued-write helpers: they stay here (goal writes use them too) and
+  // are injected into the budget modules.
 
   /**
    * #2499 slice 4: the queued write a call produced: the store's latest
@@ -1588,1047 +1245,6 @@ export class InMemoryA2ABroker {
     return this.stateStore?.latestQueuedWrite?.();
   }
 
-  private settleBudgetWrite(id: string, generation: number): void {
-    const pending = this.budgetPendingWrites.get(id);
-    if (!pending) return;
-    const rest = pending.filter((entry) => entry.generation !== generation);
-    if (rest.length > 0) this.budgetPendingWrites.set(id, rest);
-    else this.budgetPendingWrites.delete(id);
-  }
-
-  /**
-   * #2499 slice 3b-2: the generation of the newest write of a budget (the
-   * route reads it right after its write, before awaiting the queued save),
-   * for reloadBudgetFromStore.
-   */
-  getBudgetWriteGeneration(id: string): number | undefined {
-    const pending = this.budgetPendingWrites.get(id);
-    return pending?.[pending.length - 1]?.generation;
-  }
-
-  /**
-   * Re-read one budget row into memory (#2499 slice 3b). On the
-   * worker-thread topology a budget write commits in the queued save; when
-   * the route's durable-ack wait reports that save failed, the row (and its
-   * audit row) did not commit, so the route calls this to drop (or restore)
-   * the in-memory entry instead of serving a budget SQLite does not hold.
-   *
-   * #2499 slice 3b-2: with `generation` (the route's write): when the
-   * stored row is not the record this write produced (field by field), the
-   * write did not land, so its in-memory `budget.*` audit event is removed,
-   * also when a newer write of the same budget is still queued. A newer
-   * queued write keeps the in-memory record (nothing is re-read); its own
-   * route resyncs if it fails.
-   */
-  reloadBudgetFromStore(id: string, generation?: number): void {
-    const store = this.budgetStore();
-    if (!store) return;
-    const stored = store.readBudget(id);
-    const pending = this.budgetPendingWrites.get(id) ?? [];
-    if (generation !== undefined) {
-      const entry = pending.find((candidate) => candidate.generation === generation);
-      if (entry) {
-        // The write did not land unless the stored row is its record: its
-        // in-memory audit event goes, even when a newer write is pending.
-        if (!stored || !sameBudgetRecord(stored, entry.record)) this.auditEvents.delete(entry.auditEventId);
-        this.settleBudgetWrite(id, generation);
-      }
-      // A newer queued write holds the current in-memory record; its own
-      // route resyncs if it fails.
-      if ((this.budgetPendingWrites.get(id) ?? []).some((candidate) => candidate.generation > generation)) return;
-    }
-    this.unindexBudget(id);
-    if (stored) this.indexBudget(stored);
-  }
-
-  /** #2499 slice 3b-2: budget reads return copies, never the in-memory map objects. */
-  getBudget(id: string): BudgetRecord | undefined {
-    const budget = this.hasBudgets() ? this.budgets.get(id) : undefined;
-    return budget ? structuredClone(budget) : undefined;
-  }
-
-  /** The month budget of one scope, from memory (a copy). */
-  findBudgetForScope(scopeType: BudgetScopeType, scopeId: string, period: BudgetRecord["period"] = "month"): BudgetRecord | undefined {
-    const budget = this.budgetForScope(scopeType, scopeId, period);
-    return budget ? structuredClone(budget) : undefined;
-  }
-
-  private budgetForScope(scopeType: BudgetScopeType, scopeId: string, period: BudgetRecord["period"] = "month"): BudgetRecord | undefined {
-    const id = this.budgetIdsByScope.get(budgetScopeKey(scopeType, scopeId, period));
-    return id === undefined ? undefined : this.budgets.get(id);
-  }
-
-  /**
-   * From memory, ordered by scope type, scope id, period, id (code-unit
-   * order, like SQLite's binary collation); `limit` defaults to
-   * DEFAULT_BUDGET_LIST_LIMIT. Undefined when the store keeps no budgets
-   * (routes report `available: false`).
-   */
-  listBudgets(filters: BudgetListFilters = {}): BudgetRecord[] | undefined {
-    if (!this.hasBudgets()) return undefined;
-    const limit = filters.limit !== undefined && filters.limit > 0 ? Math.floor(filters.limit) : DEFAULT_BUDGET_LIST_LIMIT;
-    const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-    return [...this.budgets.values()]
-      .filter((budget) => (filters.scopeType === undefined || budget.scopeType === filters.scopeType)
-        && (filters.scopeId === undefined || budget.scopeId === filters.scopeId))
-      .sort((a, b) => compare(a.scopeType, b.scopeType) || compare(a.scopeId, b.scopeId) || compare(a.period, b.period) || compare(a.id, b.id))
-      .slice(0, limit)
-      .map((budget) => structuredClone(budget));
-  }
-
-  /** The configured mode (`A2A_BUDGET_ENFORCEMENT_MODE`, read at startup). */
-  getBudgetEnforcementMode(): BudgetEnforcementMode {
-    return this.budgetEnforcementMode;
-  }
-
-  /**
-   * Configured and effective mode for a period (decision 9: `on` runs as
-   * `shadow` while the period is not complete; `spendLedgerPeriodComplete`
-   * is the same computation as `ledger.periodComplete` in budget status).
-   * Only the stored first period is read (one metadata lookup). A read that
-   * throws counts as a budget check failure (`checkFailed`, rate-limited
-   * `broker.budget.check_failed`) and as an incomplete period, which can only
-   * weaken `on` to `shadow`. Never throws.
-   */
-  getBudgetEnforcement(periodKey: string = this.budgetPeriodKey()): BudgetEnforcementState {
-    return this.resolveBudgetEnforcement(periodKey).state;
-  }
-
-  /** getBudgetEnforcement plus whether its metadata read failed (#2499 slice 3b-2: surfaced as `checkFailed`). */
-  private resolveBudgetEnforcement(periodKey: string): { state: BudgetEnforcementState; failed: boolean } {
-    let firstPeriod: string | null = null;
-    let failed = false;
-    try {
-      firstPeriod = this.stateStore?.readSpendLedgerMetadata?.().firstPeriod ?? null;
-    } catch (error) {
-      failed = true;
-      this.recordBudgetCheckFailure(error, { source: "enforcement" });
-    }
-    return {
-      state: taskAdmission.resolveEffectiveBudgetEnforcement(this.budgetEnforcementMode, spendLedgerPeriodComplete(periodKey, firstPeriod)),
-      failed,
-    };
-  }
-
-  /** One budget against one period of the ledger (one indexed aggregate). Throws when the read fails. */
-  evaluateBudget(budget: BudgetRecord, periodKey: string = this.budgetPeriodKey()): BudgetEvaluation {
-    const store = this.requireBudgetStore();
-    const usage = store.readSpendScopeUsage({ periodKey, scopeType: budget.scopeType, scopeId: budget.scopeId });
-    return taskAdmission.evaluateBudgetUsage(budget, usage, periodKey);
-  }
-
-  /** The largest rows of one scope in a period (outliers). Throws when the read fails. */
-  listTopSpendRows(query: { periodKey: string; scopeType: BudgetScopeType; scopeId: string; limit: number }): {
-    byCost: SpendTopRow[];
-    byTokens: SpendTopRow[];
-  } {
-    // The scope type picks a SQL column: validated here too, not only by the route.
-    if (typeof query.scopeType !== "string" || !(BUDGET_SCOPE_TYPES as readonly string[]).includes(query.scopeType)) {
-      throw new BrokerError("bad_request", `scopeType must be one of ${BUDGET_SCOPE_TYPES.join(", ")}`);
-    }
-    if (typeof query.scopeId !== "string") throw new BrokerError("bad_request", "scopeId must be a string");
-    const store = this.requireBudgetStore();
-    return {
-      byCost: store.listTopSpendRows({ ...query, by: "cost" }),
-      byTokens: store.listTopSpendRows({ ...query, by: "tokens" }),
-    };
-  }
-
-  /** The month budgets of a task's agent, lane and goal scopes, from memory (map objects). */
-  private budgetsForScopes(input: { workerId?: string | null; lane?: string | null; goalId?: string | null }): BudgetRecord[] {
-    const scopes: Array<[BudgetScopeType, string | null | undefined]> = [
-      ["agent", input.workerId],
-      ["lane", input.lane],
-      ["goal", input.goalId],
-    ];
-    const found: BudgetRecord[] = [];
-    for (const [scopeType, scopeId] of scopes) {
-      if (typeof scopeId !== "string" || scopeId === "") continue;
-      const budget = this.budgetForScope(scopeType, scopeId);
-      if (budget) found.push(budget);
-    }
-    return found;
-  }
-
-  /**
-   * #2499 slice 3b-2: evaluate the given budgets with a per-call memo: one
-   * aggregate read per budget and one cost-reporting probe per worker for a
-   * whole listing. A read that fails is remembered too: later uses in the
-   * same call throw MemoizedBudgetReadFailure (not counted again). Throws
-   * when a read fails.
-   */
-  private decideBudgetScopes<D>(
-    budgets: readonly BudgetRecord[],
-    workerId: string | null | undefined,
-    context: BudgetReadContext,
-    decide: (evaluation: BudgetEvaluation, workerReportsCost: () => boolean) => D,
-  ): D[] {
-    const store = this.requireBudgetStore();
-    const { memo } = context;
-    const workerReportsCost = (): boolean => {
-      if (typeof workerId !== "string" || workerId === "") return false;
-      const failedKey = `cost:${workerId}`;
-      if (memo.failed.has(failedKey)) throw new MemoizedBudgetReadFailure();
-      let reports = memo.reportsCost.get(workerId);
-      if (reports === undefined) {
-        try {
-          reports = store.hasCostReportingSpend({ periodKey: context.periodKey, agentId: workerId });
-        } catch (error) {
-          memo.failed.add(failedKey);
-          throw error;
-        }
-        memo.reportsCost.set(workerId, reports);
-      }
-      return reports;
-    };
-    const decisions = budgets.map((budget) => {
-      if (memo.failed.has(budget.id)) throw new MemoizedBudgetReadFailure();
-      let evaluation = memo.evaluations.get(budget.id);
-      if (!evaluation) {
-        try {
-          evaluation = this.evaluateBudget(budget, context.periodKey);
-        } catch (error) {
-          memo.failed.add(budget.id);
-          throw error;
-        }
-        memo.evaluations.set(budget.id, evaluation);
-      }
-      return decide(evaluation, workerReportsCost);
-    });
-    // A full evaluation succeeded: the run of consecutive failures ends.
-    if (budgets.length > 0) this.budgetCheckFailures.consecutive = 0;
-    return decisions;
-  }
-
-  private budgetReadContext(): BudgetReadContext {
-    const periodKey = this.budgetPeriodKey();
-    return {
-      periodKey,
-      enforcement: this.resolveBudgetEnforcement(periodKey),
-      memo: { evaluations: new Map(), reportsCost: new Map(), failed: new Set() },
-    };
-  }
-
-  /** Count a failed budget read, unless it was already counted earlier in the same call. */
-  private noteBudgetReadFailure(error: unknown, context: { source: "claim" | "create" | "goal"; workerId?: string }): void {
-    if (!(error instanceof MemoizedBudgetReadFailure)) this.recordBudgetCheckFailure(error, context);
-  }
-
-  /**
-   * Claim-time budget decision (#2499 slice 3b; called from claimTask and
-   * the queued-listing filter since slice 3b-2).
-   * `workerId` is the claiming worker. It is both the agent scope key and
-   * the cost-reporting probe: the ledger's `agent_id` is the worker that did
-   * the work, which for a claim is the claimant. Looks up the month budget of
-   * the agent, lane and goal scopes (in memory), evaluates each against the
-   * current period (one indexed aggregate each), and decides per scope with
-   * decideClaimBudgetScope: tokens refuse any worker, USD refuses only a
-   * worker with a `cost_known` row this period (Decision 4; at most one
-   * probe per call), `pause` budgets never refuse at claim. `refuse` is
-   * `wouldRefuse` in effective mode `on`; `shadow` only reports. Callers
-   * should skip the call in mode `off`.
-   *
-   * Fail-open (decision 13): any read failure returns `checkFailed: true`
-   * with no refusal, counts the failure in memory (shown in budget status)
-   * and logs `broker.budget.check_failed` at most once per minute. #2499
-   * slice 3b-2: a failed enforcement-metadata read is a check failure too.
-   */
-  evaluateClaimBudget(input: {
-    workerId: string;
-    lane?: string | null;
-    goalId?: string | null;
-  }): ClaimBudgetEvaluation {
-    return this.evaluateClaimBudgetIn(input, this.budgetReadContext());
-  }
-
-  private evaluateClaimBudgetIn(
-    input: { workerId: string; lane?: string | null; goalId?: string | null },
-    context: BudgetReadContext,
-  ): ClaimBudgetEvaluation {
-    const { periodKey } = context;
-    const enforcement = context.enforcement.state;
-    // No budget table (non-SQLite store, always mode off): nothing to check.
-    if (!this.budgetStore()) return { periodKey, enforcement, checkFailed: false, scopes: [], wouldRefuse: false, refuse: false };
-    if (context.enforcement.failed) return { periodKey, enforcement, checkFailed: true, scopes: [], wouldRefuse: false, refuse: false };
-    try {
-      const decisions = this.decideBudgetScopes(
-        this.budgetsForScopes(input),
-        input.workerId,
-        context,
-        (evaluation, workerReportsCost) => taskAdmission.decideClaimBudgetScope(evaluation, workerReportsCost),
-      );
-      const wouldRefuse = decisions.some((decision) => decision.refuse);
-      return {
-        periodKey,
-        enforcement,
-        checkFailed: false,
-        scopes: decisions,
-        wouldRefuse,
-        refuse: wouldRefuse && enforcement.effectiveMode === "on",
-      };
-    } catch (error) {
-      this.noteBudgetReadFailure(error, { source: "claim", workerId: input.workerId });
-      return { periodKey, enforcement, checkFailed: true, scopes: [], wouldRefuse: false, refuse: false };
-    }
-  }
-
-  /**
-   * #2499 slice 3b-2: the claim-time refusal, called from claimTask after the
-   * status check and before any mutation. Mode `off` (or no budget for the
-   * task's scopes, in memory) reads nothing. Effective `on` with an exhausted
-   * scope throws `policy_denied` (HTTP 403) with `details.reason`
-   * `budget_exhausted` and `details.scopes`; the task stays `queued`.
-   * `shadow` (and `on` while the period is incomplete) counts the would-refuse
-   * and lets the claim through; a failed read fails open (counted in
-   * `checkFailed` by the evaluator). Both decisions log one rate-limited
-   * line (`broker.budget.claim_refused` / `broker.budget.would_refuse`).
-   */
-  private assertClaimBudget(task: TaskRecord, workerId: string): void {
-    this.applyClaimBudget({ workerId, lane: task.intent, goalId: task.goalId ?? null }, { taskId: task.id, countShadow: true });
-  }
-
-  /**
-   * #2499 slice 3b-2: the claim decision for a task that does not exist yet
-   * (the JSON-RPC default-agent inline claim, checked before the send creates
-   * anything). Effective `on` with a refusing scope throws the claim's
-   * `policy_denied` / `budget_exhausted` (counted and logged like a claim
-   * refusal); otherwise nothing is counted (the real claim counts).
-   * #2520: takes the create request the send is about to submit and
-   * normalizes it exactly as createTask does (like assertCreateBudgetAllowed),
-   * so the claim scopes are the created task's: lane = its intent, goal = its
-   * goalId, claimant = its assigned worker (else its target).
-   */
-  assertClaimBudgetAllowed(request: CreateTaskRequest): void {
-    const normalized = this.normalizeCreateTaskRequest(request).request;
-    this.applyClaimBudget(
-      {
-        workerId: normalized.assignedWorkerId ?? normalized.target.id,
-        lane: normalized.intent,
-        goalId: normalized.goalId ?? null,
-      },
-      { countShadow: false },
-    );
-  }
-
-  private applyClaimBudget(
-    input: { workerId: string; lane: string; goalId: string | null },
-    options: { taskId?: string; countShadow: boolean },
-  ): void {
-    if (this.budgetEnforcementMode === "off" || this.budgets.size === 0) return;
-    if (this.budgetsForScopes(input).length === 0) return;
-    const decision = this.evaluateClaimBudget(input);
-    if (decision.checkFailed || !decision.wouldRefuse) return;
-    if (!decision.refuse && !options.countShadow) return;
-    const scopes = taskAdmission.budgetRefusalScopes(decision.scopes);
-    const counters = this.budgetCounters.claims;
-    counters.lastAt = isoNow();
-    const line = {
-      ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
-      workerId: input.workerId,
-      scopes: scopes.map((scope) => scope.budgetId),
-    };
-    if (decision.refuse) {
-      counters.refusedTotal += 1;
-      this.warnRateLimited("broker.budget.claim_refused", { event: "broker.budget.claim_refused", ...line });
-      throw new BrokerError("policy_denied", "claim refused: a monthly budget of this task's scope is exhausted", {
-        reason: "budget_exhausted",
-        periodKey: decision.periodKey,
-        scopes,
-      });
-    }
-    counters.wouldRefuseTotal += 1;
-    this.warnRateLimited("broker.budget.would_refuse", { event: "broker.budget.would_refuse", ...line });
-  }
-
-  /**
-   * #2499 slice 3b-2 (spec "Claim retry loop"): the worker queued-listing
-   * predicate, shared by the poll route (`GET /tasks?assignedWorkerId=W&status=queued`,
-   * which applies it before its page cut), the SSE `worker-assignment-snapshot`
-   * and the live / replayed `worker-assignment` events, so all of them list
-   * the same tasks. `decide`: effective `on` omits a task whose claim by
-   * `workerId` would be refused; `shadow` keeps it as `would_omit`; a task
-   * without a budget for its scopes, without a record, or whose read failed
-   * (fail-open, counted once per scope per filter in `checkFailed`) is kept.
-   * One aggregate read per budget and one cost probe per filter (memo).
-   * Undefined in mode `off` or without budgets: nothing is read.
-   */
-  createQueuedListingBudgetFilter(workerId: string): QueuedListingBudgetFilter | undefined {
-    if (this.budgetEnforcementMode === "off" || this.budgets.size === 0) return undefined;
-    let context: BudgetReadContext | undefined;
-    const counters = this.budgetCounters.listing;
-    return {
-      decide: (taskId) => {
-        const task = this.getTask(taskId);
-        const input = { workerId, lane: task?.intent ?? null, goalId: task?.goalId ?? null };
-        if (!task || this.budgetsForScopes(input).length === 0) return "keep";
-        context ??= this.budgetReadContext();
-        const decision = this.evaluateClaimBudgetIn(input, context);
-        return decision.refuse ? "omit" : decision.wouldRefuse ? "would_omit" : "keep";
-      },
-      record: ({ omitted, wouldOmit, live }) => {
-        counters.omittedTotal += omitted;
-        if (omitted > 0) counters.lastOmittedAt = isoNow();
-        if (!live) counters.lastOmittedCount = omitted;
-        counters.wouldOmitTotal += wouldOmit;
-      },
-    };
-  }
-
-  /**
-   * #2499 slice 3b-2: createQueuedListingBudgetFilter over a whole listing
-   * (no page cut: the SSE snapshot). Records the listing's counts once.
-   */
-  filterQueuedListingForWorker<T extends { id: string }>(workerId: string, items: readonly T[]): T[] {
-    const filter = this.createQueuedListingBudgetFilter(workerId);
-    if (!filter) return [...items];
-    const kept: T[] = [];
-    let omitted = 0;
-    let wouldOmit = 0;
-    for (const item of items) {
-      const decision = filter.decide(item.id);
-      if (decision === "omit") {
-        omitted += 1;
-        continue;
-      }
-      if (decision === "would_omit") wouldOmit += 1;
-      kept.push(item);
-    }
-    filter.record({ omitted, wouldOmit });
-    return kept;
-  }
-
-  /**
-   * #2499 slice 3b-2: the create-time `pause` refusal, called from
-   * createTask before anything is created. Only `pause` budgets of the
-   * task's lane (intent), goal and agent count (decideCreateBudgetScope:
-   * token-exhausted refuses; USD-exhausted only for a cost-reporting
-   * worker). The agent is `assignedWorkerId`, else the target when it is a
-   * node (a worker); any other target kind has no agent scope and no cost
-   * probe. Effective `on`: `policy_denied` with `details.reason`
-   * `budget_paused` and `details.scopes`; `shadow`: counted
-   * (`creates.wouldRefuseTotal`) and logged. A failed read fails open.
-   * The fail -> retry task materialized inside failTask never comes through
-   * createTask, so a terminal transition never fails on a budget.
-   */
-  private assertCreateBudget(request: CreateTaskRequest, goalId: string | undefined, options: { countShadow?: boolean } = {}): void {
-    if (this.budgetEnforcementMode === "off" || this.budgets.size === 0) return;
-    const workerId = request.assignedWorkerId ?? (request.target?.kind === "node" ? request.target.id : undefined);
-    const budgets = this.budgetsForScopes({ workerId, lane: request.intent, goalId: goalId ?? null })
-      .filter((budget) => budget.enforce === "pause");
-    if (budgets.length === 0) return;
-    const context = this.budgetReadContext();
-    if (context.enforcement.failed) return;
-    let decisions: taskAdmission.CreateBudgetScopeDecision[];
-    try {
-      decisions = this.decideBudgetScopes(budgets, workerId, context, (evaluation, workerReportsCost) =>
-        taskAdmission.decideCreateBudgetScope(evaluation, workerReportsCost));
-    } catch (error) {
-      this.noteBudgetReadFailure(error, { source: "create", ...(workerId !== undefined ? { workerId } : {}) });
-      return;
-    }
-    const scopes = taskAdmission.budgetRefusalScopes(decisions);
-    if (scopes.length === 0) return;
-    const on = context.enforcement.state.effectiveMode === "on";
-    if (!on && options.countShadow === false) return;
-    const counters = this.budgetCounters.creates;
-    counters.lastAt = isoNow();
-    const line = { ...(workerId !== undefined ? { workerId } : {}), lane: request.intent, scopes: scopes.map((scope) => scope.budgetId) };
-    if (on) {
-      counters.refusedTotal += 1;
-      this.warnRateLimited("broker.budget.create_refused", { event: "broker.budget.create_refused", ...line });
-      throw new BrokerError("policy_denied", "task create refused: a paused monthly budget of this task's scope is exhausted", {
-        reason: "budget_paused",
-        periodKey: context.periodKey,
-        scopes,
-      });
-    }
-    counters.wouldRefuseTotal += 1;
-    this.warnRateLimited("broker.budget.create_would_refuse", { event: "broker.budget.create_would_refuse", ...line });
-  }
-
-  /**
-   * #2499 slice 3b-2: the create-time `pause` decision for a task a caller
-   * is about to create (the JSON-RPC send checks it before it starts an
-   * exchange, so a refusal leaves nothing behind). Throws the create's
-   * `budget_paused` refusal in effective `on`; counts nothing otherwise.
-   */
-  assertCreateBudgetAllowed(request: CreateTaskRequest): void {
-    // #2499 slice 4: the same normalization as createTask.
-    const normalized = this.normalizeCreateTaskRequest(request).request;
-    this.assertCreateBudget(normalized, normalized.goalId, { countShadow: false });
-  }
-
-  /**
-   * #2499 slice 3b-2 (spec "Enforcement points", goal scope): run on every
-   * stale-reaper sweep. For each goal-scope month budget (from memory, at
-   * most GOAL_BUDGET_SWEEP_LIMIT per sweep, round-robin by budget id) the
-   * goal's budget is evaluated against the current period; either limit
-   * exhausted counts (a goal's state is not a per-worker decision, so
-   * Decision 4 does not apply). Effective `on`: a `pursuing` goal with an
-   * exhausted budget moves to `budget_limited` (history reason
-   * `budget_exhausted`); a `budget_limited` goal that a budget limited
-   * (its last limiting event has reason `budget_exhausted`) whose budget is
-   * no longer exhausted (limit raised, or the period rolled) moves back to
-   * `pursuing` (history reason `operator_requested`, note `budget_available`).
-   * When the effective mode is not `on` (`off`, `shadow`, or `on` in an
-   * incomplete period), every goal a budget limited is resumed the same way
-   * (note `budget_enforcement_not_on`) without a spend read, and `shadow`
-   * counts would-limit decisions (`goals.wouldLimitTotal`) only. Goals in any
-   * other state are never touched; `outcome` is not set. A failed
-   * enforcement-metadata read skips the sweep (no flapping on a transient
-   * failure). Never throws: a failed read counts in `checkFailed`, a failed
-   * transition logs a rate-limited line.
-   *
-   * #2499 slice 4: the not-`on` resume pass walks `budget_limited` goals
-   * with a keyset cursor, so goals limited for another reason cannot pin it
-   * and more than `limit` budget-limited goals are all resumed over sweeps.
-   * Shadow counts `goals.wouldLimitTotal` once per goal per period.
-   *
-   * #2520: budgets are never deleted by an operator, but a goal budget can
-   * leave memory (a rolled-back write, a failed queued write resynced from
-   * the store, or a write that did not survive a restart), and a goal it
-   * limited would then stay `budget_limited`. So, once per process start and
-   * again after a goal-scope budget leaves memory (goalBudgetOrphanCheck),
-   * the resume pass also runs in effective `on` and resumes the goals a
-   * budget limited that no longer have a goal budget in memory (note
-   * `budget_available`). Without any goal budget only that pass runs (one
-   * goal-list read per page, no enforcement metadata or spend read), with
-   * note `budget_enforcement_not_on` when the configured mode is not `on`;
-   * once it has walked every budget_limited goal without a failed resume
-   * nothing is read (a failed resume keeps the check for the next sweep).
-   */
-  applyGoalBudgetLimits(options: { limit?: number } = {}): { limited: string[]; resumed: string[] } | undefined {
-    if (!this.budgetStore()) return undefined;
-    const limited: string[] = [];
-    const resumed: string[] = [];
-    let hasGoalBudget = false;
-    for (const budget of this.budgets.values()) {
-      if (budget.scopeType === "goal") {
-        hasGoalBudget = true;
-        break;
-      }
-    }
-    if (!hasGoalBudget && !this.goalBudgetOrphanCheck) return { limited, resumed };
-    const limit = Math.max(1, Math.floor(options.limit ?? GOAL_BUDGET_SWEEP_LIMIT));
-    const counters = this.budgetCounters.goals;
-    let context: BudgetReadContext | undefined;
-    if (hasGoalBudget && this.budgetEnforcementMode !== "off") {
-      context = this.budgetReadContext();
-      if (context.enforcement.failed) return { limited, resumed };
-    }
-    const on = context?.enforcement.state.effectiveMode === "on";
-    const transition = (goal: GoalRecord, toLimit: boolean, budgetId: string | undefined, note: string): boolean => {
-      const line = { goalId: goal.id, ...(budgetId !== undefined ? { budgetId } : {}) };
-      try {
-        if (toLimit) {
-          this.transitionGoalForBudget(goal, "budget_limited", "budget_exhausted", note);
-          counters.limitedTotal += 1;
-          limited.push(goal.id);
-        } else {
-          this.transitionGoalForBudget(goal, "pursuing", "operator_requested", note);
-          counters.resumedTotal += 1;
-          resumed.push(goal.id);
-        }
-        counters.lastAt = isoNow();
-        const event = toLimit ? "broker.budget.goal_limited" : "broker.budget.goal_resumed";
-        console.warn(JSON.stringify({ event, ...line, note }));
-        return true;
-      } catch (error) {
-        this.warnRateLimited("broker.budget.goal_transition_failed", {
-          event: "broker.budget.goal_transition_failed",
-          ...line,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return false;
-      }
-    };
-    if (!on || this.goalBudgetOrphanCheck) {
-      // Enforcement is not on: no goal stays limited by a budget. In `on`
-      // (orphan check only): a goal whose goal budget left memory.
-      // Without any goal budget the effective mode is not read: the
-      // configured mode names the note.
-      const notOn = hasGoalBudget ? !on : this.budgetEnforcementMode !== "on";
-      const orphanOnly = hasGoalBudget && on;
-      try {
-        const cursor = this.goalResumeCursor;
-        const page = this.listGoals({ status: "budget_limited", limit, ...(cursor ? { after: cursor } : {}) });
-        const last = page[page.length - 1];
-        this.goalResumeCursor = page.length === limit && last ? { updatedAt: last.updatedAt, id: last.id } : undefined;
-        for (const goal of page) {
-          if (lastGoalLimitReason(goal) !== "budget_exhausted") continue;
-          if (orphanOnly && this.budgetForScope("goal", goal.id)) continue;
-          if (!transition(goal, false, undefined, notOn ? "budget_enforcement_not_on" : "budget_available")) {
-            this.goalResumeWalkFailed = true;
-          }
-        }
-        // Every budget_limited goal has been walked once. #2520: the orphan
-        // check ends only when no resume in that walk failed; otherwise the
-        // next sweep walks again from the start and retries.
-        if (this.goalResumeCursor === undefined) {
-          if (!this.goalResumeWalkFailed) this.goalBudgetOrphanCheck = false;
-          this.goalResumeWalkFailed = false;
-        }
-      } catch (error) {
-        this.warnRateLimited("broker.budget.goal_transition_failed", {
-          event: "broker.budget.goal_transition_failed",
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-      if (!context) return { limited, resumed };
-    }
-    const cursor = this.goalBudgetSweepCursor;
-    const page = [...this.budgets.values()]
-      .filter((budget) => budget.scopeType === "goal" && budget.period === "month" && (cursor === undefined || budget.id > cursor))
-      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-      .slice(0, limit);
-    this.goalBudgetSweepCursor = page.length === limit ? page[page.length - 1]!.id : undefined;
-    for (const budget of page) {
-      let goal: GoalRecord | undefined;
-      let exhausted: boolean;
-      try {
-        goal = this.getGoal(budget.scopeId);
-        const limitedByBudget = goal?.status === "budget_limited" && lastGoalLimitReason(goal) === "budget_exhausted";
-        if (!goal || (goal.status !== "pursuing" && !(on && limitedByBudget))) continue;
-        const [evaluation] = this.decideBudgetScopes([budget], null, context!, (value) => value);
-        exhausted = evaluation!.usdExhausted || evaluation!.tokensExhausted;
-      } catch (error) {
-        this.noteBudgetReadFailure(error, { source: "goal" });
-        continue;
-      }
-      const toLimit = goal.status === "pursuing" && exhausted;
-      const toResume = goal.status === "budget_limited" && !exhausted;
-      if (!toLimit && !toResume) continue;
-      if (!on) {
-        // #2499 slice 4: once per goal per period, not once per sweep.
-        if (this.goalWouldLimitPeriod !== context!.periodKey) {
-          this.goalWouldLimitPeriod = context!.periodKey;
-          this.goalWouldLimitCounted.clear();
-        }
-        if (this.goalWouldLimitCounted.has(goal.id)) continue;
-        this.goalWouldLimitCounted.add(goal.id);
-        counters.wouldLimitTotal += 1;
-        counters.lastAt = isoNow();
-        this.warnRateLimited("broker.budget.goal_would_limit", { event: "broker.budget.goal_would_limit", goalId: goal.id, budgetId: budget.id });
-        continue;
-      }
-      transition(goal, toLimit, budget.id, toLimit ? "budget_exhausted" : "budget_available");
-    }
-    return { limited, resumed };
-  }
-
-  /**
-   * #2499 slice 3b-2: one goal status transition with its history event and
-   * `goal.status_changed` audit event, in one commitMutation (the goal row
-   * rides the save hints with the audit row on SQLite; a store without a goal
-   * table keeps goals in the snapshot, so it needs a full persist). A throw
-   * undoes the in-memory record, the staged row and the audit event. The
-   * goal overlay (goalUpdates) is dropped as soon as the row is durable:
-   * right away after an in-process save, when the queued write settles on
-   * the worker-thread topology. A failed queued write drops the overlay
-   * (reads go back to the stored row) and the transition's in-memory audit
-   * event, and logs `broker.budget.goal_write_failed`.
-   */
-  private transitionGoalForBudget(
-    goal: GoalRecord,
-    to: GoalRecord["status"],
-    reason: GoalStatusEvent["reason"],
-    note: string,
-  ): void {
-    const now = isoNow();
-    const next: GoalRecord = {
-      ...structuredClone(goal),
-      status: to,
-      updatedAt: now,
-      history: [
-        ...structuredClone(goal.history),
-        { id: randomUUID(), goalId: goal.id, from: goal.status, to, reason, createdAt: now, note },
-      ],
-    };
-    const store = this.goalStore();
-    const previousUpdate = this.goalUpdates.get(goal.id);
-    const previousStaged = this.pendingHot.stagedGoal(goal.id);
-    const writeBefore = this.latestQueuedWrite();
-    let auditEventId: string | undefined;
-    try {
-      this.commitMutation(() => {
-        if (store) {
-          this.goalUpdates.set(goal.id, next);
-          this.pendingHot.stageGoal(next);
-        } else {
-          this.goals.set(goal.id, next);
-        }
-        auditEventId = this.appendAuditEvent({
-          actorId: "broker",
-          action: "goal.status_changed",
-          targetType: "goal",
-          targetId: goal.id,
-          note: `${goal.status}->${to}:${reason}`,
-        }).id;
-        if (store) this.persistState();
-        else this.persistState(undefined, { forceFull: true });
-      });
-    } catch (error) {
-      if (store) {
-        if (previousUpdate) this.goalUpdates.set(goal.id, previousUpdate);
-        else this.goalUpdates.delete(goal.id);
-        this.pendingHot.unstageGoal(goal.id, previousStaged);
-      } else {
-        this.goals.set(goal.id, goal);
-      }
-      if (auditEventId) this.auditEvents.delete(auditEventId);
-      throw error;
-    }
-    if (!store) return;
-    const dropOverlay = () => {
-      if (this.goalUpdates.get(goal.id) === next) this.goalUpdates.delete(goal.id);
-    };
-    const queued = this.queuedWriteSince(writeBefore);
-    if (!queued) {
-      dropOverlay();
-      return;
-    }
-    queued.then(dropOverlay, () => {
-      dropOverlay();
-      // #2523 x #2520: a resume whose queued write failed leaves the goal
-      // budget_limited on disk, though the walk counted it as resumed and may
-      // have ended the orphan check. Re-arm it, so a sweep after the recovery
-      // save walks the budget_limited goals again (a failed limit needs
-      // nothing: the regular budget pass re-evaluates it).
-      if (to === "pursuing") {
-        this.goalBudgetOrphanCheck = true;
-        this.goalResumeCursor = undefined;
-        this.goalResumeWalkFailed = false;
-      }
-      if (auditEventId) this.auditEvents.delete(auditEventId);
-      this.warnRateLimited("broker.budget.goal_write_failed", { event: "broker.budget.goal_write_failed", goalId: goal.id });
-    });
-  }
-
-  /**
-   * #2499 slice 3b-2: a late metering lost with a failed save. The G1 late
-   * metering rides the late-evidence save; when that save fails, the task
-   * keeps its late evidence in memory but the spend row stays unmetered, and
-   * a worker retry is idempotent (no second staging). On every stale-reaper
-   * sweep, in every enforcement mode (ledger correctness, like the 3a late
-   * metering), this pass checks at most LATE_METERING_PASS_LIMIT canceled
-   * tasks with late evidence (one primary-key read each) and restages the
-   * same guarded metering (buildLateSpendMetering + the store's
-   * still-unmetered, same-agent guard) for rows that are still unmetered.
-   * A pass walks a snapshot of the candidate ids taken when it starts, so a
-   * sweep continues where the previous one stopped. A task with nothing to
-   * restage is settled after its read; a missing row is the
-   * reconciliation's job. #2499 slice 4: a restaged task is settled only
-   * once its repair save succeeded (in process: after the synchronous save;
-   * worker-thread: when the queued write acks). A failed save leaves it for
-   * the next pass, up to LATE_METERING_MAX_ATTEMPTS failures, then it is
-   * settled with one `broker.spend.late_metering_restage_abandoned` line; a
-   * pass that holds a task whose save failed before writes row by row.
-   * Returns undefined when a read or a save failed. Settled ids whose task
-   * left the task map are evicted when a pass starts. Written with direct
-   * saveHotEntities calls (one per pass, or one per row after a failed
-   * save), like the reconciliation. Never throws.
-   */
-  restageLostLateMeterings(options: { limit?: number } = {}): { restaged: number; checked: number } | undefined {
-    const store = this.stateStore;
-    if (!this.hasSpendLedger() || !store?.readSpendEventMetering || !store.saveHotEntities) return undefined;
-    const limit = Math.max(1, Math.floor(options.limit ?? LATE_METERING_PASS_LIMIT));
-    const pendingOrSettled = (id: string) => this.lateMeteringSettled.has(id) || this.lateMeteringInFlight.has(id);
-    if (this.lateMeteringIndex >= this.lateMeteringKeys.length) {
-      for (const id of this.lateMeteringSettled) {
-        if (!this.tasks.has(id)) this.lateMeteringSettled.delete(id);
-      }
-      for (const id of this.lateMeteringAttempts.keys()) {
-        if (!this.tasks.has(id)) this.lateMeteringAttempts.delete(id);
-      }
-      this.lateMeteringKeys = [];
-      for (const [id, task] of this.tasks) {
-        if (task.status === "canceled" && task.lateEvidenceAfterCancel && !pendingOrSettled(id)) this.lateMeteringKeys.push(id);
-      }
-      this.lateMeteringIndex = 0;
-    }
-    const settle = (id: string) => {
-      this.lateMeteringSettled.add(id);
-      this.lateMeteringAttempts.delete(id);
-    };
-    const saveFailed = (ids: readonly string[]) => {
-      for (const id of ids) {
-        const attempts = (this.lateMeteringAttempts.get(id) ?? 0) + 1;
-        if (attempts < LATE_METERING_MAX_ATTEMPTS) {
-          this.lateMeteringAttempts.set(id, attempts);
-          continue;
-        }
-        settle(id);
-        console.warn(JSON.stringify({ event: "broker.spend.late_metering_restage_abandoned", taskId: id, attempts }));
-      }
-    };
-    const meterings: SpendLateMeteringRecord[] = [];
-    const meteredIds: string[] = [];
-    let checked = 0;
-    try {
-      while (this.lateMeteringIndex < this.lateMeteringKeys.length && checked < limit) {
-        const id = this.lateMeteringKeys[this.lateMeteringIndex]!;
-        const task = this.tasks.get(id);
-        if (!task || task.status !== "canceled" || !task.lateEvidenceAfterCancel || pendingOrSettled(id)) {
-          this.lateMeteringIndex += 1;
-          continue;
-        }
-        checked += 1;
-        const row = store.readSpendEventMetering(id);
-        this.lateMeteringIndex += 1;
-        const unmetered = row !== undefined && !row.costKnown && row.inputTokens === 0 && row.outputTokens === 0;
-        const built = unmetered && row.agentId === task.lateEvidenceAfterCancel.submittedBy
-          ? taskTerminal.buildLateSpendMetering(task)
-          : undefined;
-        if (built?.metering) {
-          meterings.push(built.metering);
-          meteredIds.push(id);
-        } else {
-          settle(id);
-        }
-      }
-    } catch (error) {
-      this.warnRateLimited("broker.spend.late_metering_restage_failed", {
-        event: "broker.spend.late_metering_restage_failed",
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return undefined;
-    }
-    if (meterings.length > 0) {
-      // One write per pass; once a task's save failed, its pass writes row by
-      // row, so one bad row cannot hold back the others.
-      const submit = (batch: SpendLateMeteringRecord[], ids: string[]): boolean => {
-        const writeBefore = this.latestQueuedWrite();
-        try {
-          store.saveHotEntities!.call(store, { spendMeterings: batch });
-        } catch (error) {
-          saveFailed(ids);
-          this.warnRateLimited("broker.spend.late_metering_restage_failed", {
-            event: "broker.spend.late_metering_restage_failed",
-            error: error instanceof Error ? error.message : String(error),
-          });
-          return false;
-        }
-        const queued = this.queuedWriteSince(writeBefore);
-        if (!queued) {
-          for (const id of ids) settle(id);
-          return true;
-        }
-        for (const id of ids) this.lateMeteringInFlight.add(id);
-        queued.then(
-          () => {
-            for (const id of ids) {
-              this.lateMeteringInFlight.delete(id);
-              settle(id);
-            }
-          },
-          () => {
-            for (const id of ids) this.lateMeteringInFlight.delete(id);
-            saveFailed(ids);
-          },
-        );
-        return true;
-      };
-      let submitted = 0;
-      if (meteredIds.some((id) => this.lateMeteringAttempts.has(id))) {
-        meterings.forEach((metering, index) => {
-          if (submit([metering], [meteredIds[index]!])) submitted += 1;
-        });
-      } else if (submit(meterings, meteredIds)) {
-        submitted = meterings.length;
-      }
-      if (submitted > 0) {
-        this.warnRateLimited("broker.spend.late_metering_restaged", {
-          event: "broker.spend.late_metering_restaged",
-          count: submitted,
-        });
-      }
-      if (submitted < meterings.length) return undefined;
-    }
-    return { restaged: meterings.length, checked };
-  }
-
-  private recordBudgetCheckFailure(
-    error: unknown,
-    context: { source: "claim" | "enforcement" | "create" | "goal" | "alert"; workerId?: string },
-  ): void {
-    this.budgetCheckFailures = {
-      count: this.budgetCheckFailures.count + 1,
-      lastAt: isoNow(),
-      consecutive: this.budgetCheckFailures.consecutive + 1,
-    };
-    this.warnRateLimited("broker.budget.check_failed", {
-      event: "broker.budget.check_failed",
-      source: context.source,
-      ...(context.workerId !== undefined ? { workerId: context.workerId } : {}),
-      count: this.budgetCheckFailures.count,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-
-  /**
-   * Failed budget reads since startup (in memory; served even when a status
-   * read fails). #2499 slice 3b-2: `consecutive` is the run of failures since
-   * the last successful budget evaluation; enforcement stays fail-open.
-   */
-  getBudgetCheckFailures(): { count: number; lastAt: string | null; consecutive: number } {
-    return { ...this.budgetCheckFailures };
-  }
-
-  /** #2499 slice 3b-2: enforcement counters since startup (a copy; `GET /budgets/status`). */
-  getBudgetEnforcementCounters(): BudgetEnforcementCounters {
-    return structuredClone(this.budgetCounters);
-  }
-
-  /**
-   * #2499 slice 4: evaluate budget alerts (spec "Alerts and read surfaces").
-   * Run by every stale-reaper sweep (after the reconciliation and the goal
-   * limits) and once at startup (bounded by BUDGET_ALERT_STARTUP_LIMIT; every
-   * loaded budget starts queued). Each evaluated budget gets one aggregate
-   * read (evaluateBudget) against the current period; its alert
-   * (projectBudgetAlert: `budget_exhausted`, else `budget_warn`, else none)
-   * is cached for getBudgetAlerts. Per call at most `limit`
-   * (BUDGET_ALERT_SWEEP_LIMIT) budgets: budgets written since their last
-   * evaluation first, by id; then (#2520) budgets whose last evaluation
-   * failed, oldest failure first, at most a quarter of `limit` (at least
-   * one); then round-robin by id over every other budget (failed ones past
-   * that share included); the rest keep their previous result. Alerts are
-   * visibility only, so they are computed in every enforcement mode, but
-   * only on a store with a spend ledger. Mode `off` reads no enforcement
-   * metadata; nothing is read without budgets.
-   *
-   * #2520: each budget's read, projection and cache update run in one try.
-   * A budget whose evaluation fails keeps its previous alert (no flapping),
-   * stays queued as a failed retry for the next calls (moved behind the
-   * other failed retries, so budgets that always fail take turns and never
-   * take more than the retry share) and counts in `checkFailed`
-   * (`source: "alert"`). Only a call in which every evaluation
-   * succeeded ends the run of consecutive failures, so a failure that
-   * recurs on every sweep is not masked by the other budgets' successes.
-   * A same-id alert keeps its first `detectedAt` for as long as it stays
-   * open (a failed read does not close it); an alert that resolved and opens
-   * again gets the time of the sweep that re-opened it, like its new
-   * `operator-alert-opened` event. A budget that becomes exhausted, or stops
-   * being exhausted, bumps the budget revision (getBudgetRevision).
-   * `changed`: the projected alert set (ids) differs from the previous call.
-   * Never throws.
-   */
-  evaluateBudgetAlerts(options: { limit?: number } = {}): { evaluated: number; failed: number; changed: boolean } | undefined {
-    if (!this.budgetStore() || !this.hasSpendLedger()) return undefined;
-    let evaluated = 0;
-    let failed = 0;
-    try {
-      if (this.budgets.size === 0) {
-        this.budgetAlertEntries.clear();
-        this.budgetAlertDirty.clear();
-        this.budgetAlertFailed.clear();
-      } else {
-        const periodKey = this.budgetPeriodKey();
-        const enforcement = this.budgetEnforcementMode === "off"
-          ? { state: taskAdmission.resolveEffectiveBudgetEnforcement("off", false), failed: false }
-          : this.resolveBudgetEnforcement(periodKey);
-        const modes = {
-          configuredMode: enforcement.state.configuredMode,
-          effectiveMode: enforcement.failed ? null : enforcement.state.effectiveMode,
-        };
-        for (const id of this.budgetAlertEntries.keys()) {
-          if (!this.budgets.has(id)) this.budgetAlertEntries.delete(id);
-        }
-        const byId = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-        const limit = Math.max(1, Math.floor(options.limit ?? BUDGET_ALERT_SWEEP_LIMIT));
-        for (const id of this.budgetAlertFailed) {
-          if (!this.budgets.has(id)) this.budgetAlertFailed.delete(id);
-        }
-        const dirty = [...this.budgetAlertDirty]
-          .filter((id) => this.budgets.has(id) && !this.budgetAlertFailed.has(id))
-          .sort(byId)
-          .slice(0, limit);
-        const retryCap = Math.min(limit - dirty.length, Math.max(1, Math.floor(limit * BUDGET_ALERT_RETRY_SHARE)));
-        const retries = [...this.budgetAlertFailed].slice(0, Math.max(0, retryCap));
-        const picked = new Set([...dirty, ...retries]);
-        // Round-robin over the other budgets by id, continuing after the
-        // cursor and wrapping to the start within the same sweep.
-        const cursor = this.budgetAlertCursor;
-        const others = [...this.budgets.keys()].filter((id) => !picked.has(id)).sort(byId);
-        const start = cursor === undefined ? 0 : others.findIndex((id) => id > cursor);
-        const rotated = start <= 0 ? others : [...others.slice(start), ...others.slice(0, start)];
-        const rest = rotated.slice(0, limit - picked.size);
-        if (rest.length > 0) this.budgetAlertCursor = rest[rest.length - 1];
-        const page = [...dirty, ...retries, ...rest].map((id) => this.budgets.get(id)!);
-        const now = isoNow();
-        for (const budget of page) {
-          try {
-            const evaluation = this.evaluateBudget(budget, periodKey);
-            const previous = this.budgetAlertEntries.get(budget.id)?.alert ?? null;
-            let alert = projectBudgetAlert({ evaluation, enforcement: modes, detectedAt: now });
-            // Same alert (same id: kind, budget, period) keeps its first detection time.
-            if (alert && previous && previous.id === alert.id) alert = { ...alert, detectedAt: previous.detectedAt };
-            this.budgetAlertEntries.set(budget.id, { periodKey, alert });
-            this.budgetAlertDirty.delete(budget.id);
-            this.budgetAlertFailed.delete(budget.id);
-            if ((previous?.kind === "budget_exhausted") !== (alert?.kind === "budget_exhausted")) this.budgetRevision += 1;
-            evaluated += 1;
-          } catch (error) {
-            failed += 1;
-            this.budgetAlertDirty.delete(budget.id);
-            // Behind the other failed retries (insertion order).
-            this.budgetAlertFailed.delete(budget.id);
-            this.budgetAlertFailed.add(budget.id);
-            this.recordBudgetCheckFailure(error, { source: "alert" });
-          }
-        }
-        if (evaluated > 0 && failed === 0) this.budgetCheckFailures.consecutive = 0;
-      }
-    } catch (error) {
-      this.warnRateLimited("broker.budget.alert_evaluation_failed", {
-        event: "broker.budget.alert_evaluation_failed",
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-    const idsKey = this.getBudgetAlerts().map((alert) => alert.id).join("\n");
-    const changed = idsKey !== this.budgetAlertIdsKey;
-    this.budgetAlertIdsKey = idsKey;
-    return { evaluated, failed, changed };
-  }
-
-  /**
-   * #2499 slice 4: the cached budget alerts for the alert projection (copies,
-   * by id). From memory only, no store read: entries evaluated for an
-   * earlier period are not served, so an alert resolves when the period
-   * rolls. Empty without a spend ledger.
-   */
-  getBudgetAlerts(): Alert[] {
-    if (this.budgetAlertEntries.size === 0 || !this.hasSpendLedger()) return [];
-    const periodKey = this.budgetPeriodKey();
-    const alerts: Alert[] = [];
-    for (const [id, entry] of this.budgetAlertEntries) {
-      if (entry.alert && entry.periodKey === periodKey && this.budgets.has(id)) alerts.push(structuredClone(entry.alert));
-    }
-    return alerts.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  }
-
-  /**
-   * #2499 slice 4: changes whenever a budget changes in memory or the period
-   * rolls; nothing else can make a budget-omitted task claimable again (the
-   * mode is fixed at startup and spend only grows). #2520: it also changes
-   * when the alert sweep sees a budget become exhausted (spend reached a
-   * limit) or stop being exhausted, so a scope that just ran out is noticed
-   * the next time the sweep evaluates that budget: the next sweep with up to
-   * BUDGET_ALERT_SWEEP_LIMIT budgets, otherwise within one round-robin
-   * cycle (a budget written since its last evaluation goes first). The
-   * worker assignment stream sends a fresh, filtered
-   * snapshot when it changes.
-   */
-  getBudgetRevision(): string {
-    return `${this.budgetRevision}:${this.budgetPeriodKey()}`;
-  }
-
-  /** Rate-limited diagnostic for a failed budget status read (the route still answers 200). */
-  noteBudgetStatusReadFailure(error: unknown): void {
-    this.warnRateLimited("broker.budget.status_read_failed", {
-      event: "broker.budget.status_read_failed",
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
 
   /** Per-status counts of tasks linked to a goal (read model only). */
   countGoalTasksByStatus(goalId: string): Record<string, number> {

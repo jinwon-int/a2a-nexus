@@ -477,8 +477,8 @@ test("#2520 a projection that throws loses no turn: the budget is queued again a
     spend(h, { lane: "lane-2", inputTokens: 20 });
     // The stored row of b-1 makes the projection throw (a bad enforce value
     // read back would do the same): only b-1 fails, b-2 is still evaluated.
-    const evaluate = h.broker.evaluateBudget.bind(h.broker);
-    const throwing = mock.method(h.broker, "evaluateBudget", (record: BudgetRecord, periodKey?: string) => {
+    const evaluate = h.broker["budgetControl"].evaluateBudget.bind(h.broker["budgetControl"]);
+    const throwing = mock.method(h.broker["budgetControl"], "evaluateBudget", (record: BudgetRecord, periodKey?: string) => {
       const evaluation = evaluate(record, periodKey);
       if (record.id !== "b-1") return evaluation;
       return Object.defineProperty({ ...evaluation }, "warn", { get() { throw new Error("projection failed"); } });
@@ -597,8 +597,8 @@ test("#2520 the startup pass is bounded; budgets past the bound are queued for t
     h.reopen();
     // The constructor called evaluateBudgetAlerts with the startup bound
     // (1000 here, more than 4): every budget has an entry.
-    const entries = h.broker["budgetAlertEntries"] as Map<string, unknown>;
-    const dirty = h.broker["budgetAlertDirty"] as Set<string>;
+    const entries = h.broker["budgetControl"]["budgetAlertEntries"] as Map<string, unknown>;
+    const dirty = h.broker["budgetControl"]["budgetAlertDirty"] as Set<string>;
     assert.equal(entries.size, 4);
     assert.equal(dirty.size, 0);
     // A smaller bound leaves the rest queued, by id, for the next sweeps.
