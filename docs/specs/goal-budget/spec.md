@@ -226,11 +226,13 @@ Conclusions:
     domain, `core/budget/broker-spend-ledger.ts`. Step 4 moved the budgets
     (records, enforcement, admission decisions, goal limits, late metering,
     alerts) into `core/budget/broker-budget-records.ts` and its subclass
-    `core/budget/broker-budget-control.ts`. Goals follow in a later step.
+    `core/budget/broker-budget-control.ts`. Step 5 moved the goal state and
+    the goal methods into `core/budget/broker-goals.ts`; the budget goal
+    transitions stay in the control class (option A on #2620).
     The domain is an owner decision on
     [#2619](https://github.com/jinwon-int/a2a-nexus/issues/2619) item 4.
 - **Script budget** (`scripts/check-script-budget.mjs`, `core=175/175` when this
-  spec was written, `176/176` after #2620 step 3, `178/178` after step 4; `scripts/*.mjs=160/160`,
+  spec was written, `176/176` after #2620 step 3, `178/178` after step 4, `179/179` after step 5; `scripts/*.mjs=160/160`,
   `core-ceremony=16/16`):
   - New logic should fold into the existing modules above. Folding it all into
     `broker.ts` grew that file from 3,949 to 6,560 lines; since the #2619 item 4
