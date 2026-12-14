@@ -111,7 +111,7 @@
       ],
       "description": "Adapter layer: the SQLite state store, snapshot I/O, retention and cleanup, review-lineage stores. Everything except transport and the facade."
     },
-    "transport": {
+    "budget": {
       "mayImport": [
         "kernel",
         "dispatch",
@@ -122,6 +122,21 @@
         "policy-approval",
         "observability",
         "store"
+      ],
+      "description": "#2499 spend ledger, budgets and goals, moved out of the facade one cluster per PR (#2620; domain added by owner decision 2026-12-14 on #2619 item 4). Imports everything up to the store layer (the BrokerStateStore surface it persists through); transport, the facade and test support may import it."
+    },
+    "transport": {
+      "mayImport": [
+        "kernel",
+        "dispatch",
+        "claim",
+        "execution",
+        "completion",
+        "evidence-retrieval",
+        "policy-approval",
+        "observability",
+        "store",
+        "budget"
       ],
       "description": "Conversation, exchange and conference planes, task event stream, request security. Everything except the facade."
     },
@@ -136,6 +151,7 @@
         "policy-approval",
         "observability",
         "store",
+        "budget",
         "transport"
       ],
       "description": "broker.ts, the InMemoryA2ABroker composition root. Stays at the core/ root. No other domain may import it."
@@ -151,6 +167,7 @@
         "policy-approval",
         "observability",
         "store",
+        "budget",
         "transport",
         "facade"
       ],

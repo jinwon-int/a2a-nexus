@@ -221,9 +221,18 @@ Conclusions:
   - Persistence → store (`store.ts`) or a kernel `*-repository`.
   - Claim and create gates → dispatch (`core/dispatch/broker-task-admission.ts`).
   - Alerts → observability (`alert-projection.ts`).
-- **Script budget** (`scripts/check-script-budget.mjs`, currently `core=175/175`,
-  `scripts/*.mjs=160/160`, `core-ceremony=16/16`):
-  - New logic should fold into the existing modules above.
+  - Update 2026-12-14 ([#2620](https://github.com/jinwon-int/a2a-nexus/issues/2620) step 3):
+    the spend ledger moved out of the facade (`broker.ts`) into a new **budget**
+    domain, `core/budget/broker-spend-ledger.ts`. Budgets and goals follow in
+    later steps. The domain is an owner decision on
+    [#2619](https://github.com/jinwon-int/a2a-nexus/issues/2619) item 4.
+- **Script budget** (`scripts/check-script-budget.mjs`, `core=175/175` when this
+  spec was written, `176/176` after #2620 step 3; `scripts/*.mjs=160/160`,
+  `core-ceremony=16/16`):
+  - New logic should fold into the existing modules above. Folding it all into
+    `broker.ts` grew that file from 3,949 to 6,560 lines; since the #2619 item 4
+    decision (2026-12-14), a PR that extracts a cohesive cluster may add a core
+    module instead.
   - Any new core file needs a justified budget raise in the same PR.
   - File names must avoid ceremony markers (`approval`, `rehearsal`, `preflight`, …).
 - **Trust model:** unchanged. No signed artifact gains or loses fields.
