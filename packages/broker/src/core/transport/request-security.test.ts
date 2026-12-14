@@ -434,7 +434,7 @@ test("A2A HTTP Signature key registry parses and validates credential lifecycle 
   writeFileSync(badInstant, JSON.stringify({
     "worker:workerbeta:v1": { keyid: "worker:workerbeta:v1", workerId: "workerbeta", publicKeyJwk: testPublicJwk, expiresAt: "not-a-date" },
   }));
-  assert.throws(() => loadA2AHttpSignatureKeyRegistryFile(badInstant), /expiresAt must be an ISO-8601 instant/);
+  assert.throws(() => loadA2AHttpSignatureKeyRegistryFile(badInstant), /expiresAt must be an RFC 3339 instant/);
 
   const invertedWindow = join(dir, "inverted-window.json");
   writeFileSync(invertedWindow, JSON.stringify({
@@ -447,6 +447,53 @@ test("A2A HTTP Signature key registry parses and validates credential lifecycle 
     },
   }));
   assert.throws(() => loadA2AHttpSignatureKeyRegistryFile(invertedWindow), /notBefore must be earlier than expiresAt/);
+});
+
+test("A2A HTTP Signature key registry rejects lifecycle instants without an explicit offset (#2630)", () => {
+  const dir = trackTempDir(mkdtempSync(join(tmpdir(), "a2a-signature-registry-instants-")));
+  // Date.parse accepts each of these and reads them in the broker host's time zone.
+  const cases: Array<[string, string]> = [
+    ["notBefore", "2026-07-01T00:00:00"],
+    ["notBefore", "2026-07-01"],
+    ["expiresAt", "Jul 1 2026"],
+    ["expiresAt", "2026/07/01 00:00"],
+  ];
+  for (const [field, value] of cases) {
+    const file = join(dir, `${field}-${cases.findIndex((entry) => entry[1] === value)}.json`);
+    writeFileSync(file, JSON.stringify({
+      "worker:workerbeta:v1": { keyid: "worker:workerbeta:v1", workerId: "workerbeta", publicKeyJwk: testPublicJwk, [field]: value },
+    }));
+    assert.throws(() => loadA2AHttpSignatureKeyRegistryFile(file), new RegExp(`${field} must be an RFC 3339 instant with an explicit offset`), value);
+  }
+
+  const offsetFile = join(dir, "offset.json");
+  writeFileSync(offsetFile, JSON.stringify({
+    "worker:workerbeta:v1": {
+      keyid: "worker:workerbeta:v1",
+      workerId: "workerbeta",
+      publicKeyJwk: testPublicJwk,
+      notBefore: "2026-07-01T09:00:00+09:00",
+      expiresAt: "2026-07-01T00:00:01Z",
+    },
+  }));
+  const record = loadA2AHttpSignatureKeyRegistryFile(offsetFile)["worker:workerbeta:v1"];
+  assert.equal(record.notBefore, "2026-07-01T09:00:00+09:00", "an explicit offset is kept verbatim");
+});
+
+test("A2A HTTP Signature verifier fails closed on a key validity bound it cannot read (#2630)", () => {
+  const now = 1770861630; // within the fixture's created/expires window
+  const request = makeSignedA2ARequest();
+  // A registry handed to the verifier without the file loader: an unreadable
+  // bound used to compare false against NaN and let the signature through.
+  for (const window of [{ notBefore: "not-a-date" }, { expiresAt: "not-a-date" }, { notBefore: "2026-02-12T00:00:00" }]) {
+    const result = verifyA2AHttpSignature(
+      request,
+      { "worker:workerbeta:v1": { ...a2aKeyRegistry["worker:workerbeta:v1"], ...window } },
+      { nowEpochSeconds: now },
+    );
+    assert.equal(result.ok, false, JSON.stringify(window));
+    assert.equal(result.ok === false && result.code, "a2a_signature_key_inactive", JSON.stringify(window));
+  }
 });
 
 test("A2A HTTP Signature verifier rejects revoked keys and keys outside their validity window (#691)", () => {

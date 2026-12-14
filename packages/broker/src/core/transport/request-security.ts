@@ -41,6 +41,7 @@
 import { createHash, createHmac, createPublicKey, timingSafeEqual, verify, type KeyObject } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { keyValidityWindowViolation, parseRfc3339Instant } from "a2a-attestation";
 import { z } from "zod";
 
 import { BrokerError } from "../broker-error.js";
@@ -240,7 +241,7 @@ function parseRegistryLifecycle(
   const expiresAt = parseRegistryInstant(record.expiresAt, "expiresAt", keyid);
   if (notBefore !== undefined) result.notBefore = notBefore;
   if (expiresAt !== undefined) result.expiresAt = expiresAt;
-  if (notBefore !== undefined && expiresAt !== undefined && Date.parse(notBefore) >= Date.parse(expiresAt)) {
+  if (notBefore !== undefined && expiresAt !== undefined && (parseRfc3339Instant(notBefore) ?? 0) >= (parseRfc3339Instant(expiresAt) ?? 0)) {
     throw new Error(
       `A2A HTTP Signature key registry record ${keyid} notBefore must be earlier than expiresAt`,
     );
@@ -252,9 +253,9 @@ function parseRegistryInstant(value: unknown, field: string, keyid: string): str
   if (value === undefined) {
     return undefined;
   }
-  if (typeof value !== "string" || Number.isNaN(Date.parse(value))) {
+  if (typeof value !== "string" || parseRfc3339Instant(value) === undefined) {
     throw new Error(
-      `A2A HTTP Signature key registry record ${keyid} ${field} must be an ISO-8601 instant when present`,
+      `A2A HTTP Signature key registry record ${keyid} ${field} must be an RFC 3339 instant with an explicit offset (e.g. 2026-07-01T00:00:00Z) when present`,
     );
   }
   return value;
@@ -522,11 +523,9 @@ export function verifyA2AHttpSignature(
   if (parsed.created > nowEpochSeconds + clockSkewSeconds || parsed.expires <= nowEpochSeconds || parsed.expires <= parsed.created) {
     return signatureFailure("a2a_signature_time_invalid", "A2A HTTP signature created/expires window is invalid");
   }
-  if (keyRecord.notBefore !== undefined && nowEpochSeconds < Math.floor(Date.parse(keyRecord.notBefore) / 1000)) {
-    return signatureFailure("a2a_signature_key_inactive", "A2A HTTP signature key is not yet valid");
-  }
-  if (keyRecord.expiresAt !== undefined && nowEpochSeconds >= Math.floor(Date.parse(keyRecord.expiresAt) / 1000)) {
-    return signatureFailure("a2a_signature_key_inactive", "A2A HTTP signature key has expired");
+  const keyWindow = keyValidityWindowViolation(keyRecord.notBefore, keyRecord.expiresAt, nowEpochSeconds);
+  if (keyWindow) {
+    return signatureFailure("a2a_signature_key_inactive", `A2A HTTP signature key ${keyWindow}`);
   }
 
   const signatureBytes = parseA2AHttpSignatureBytes(request.signature);
