@@ -3343,3 +3343,21 @@ for (const [label, secondCost, expectedCost] of [["both priced", 0.1, 0.30000000
     }
   });
 }
+
+test("patch bridge analysis mode keeps object list items and reports contractViolations (#2617)", () => {
+  const pickLists = (value) => Object.fromEntries(["findings", "risks", "recommendations", "evidenceRefs", "contractViolations"].map((key) => [key, value[key]]));
+  const result = __test.normalizeAnalysisResponse({ status: "done", summary: "s", ...{
+    findings: ["plain finding", { id: "F1", claim: "carrier drift", severity: "high" }],
+    risks: [{ risk: "lost evidence", likelihood: "low" }],
+    recommendations: ["  keep strings as they are  "],
+    evidenceRefs: ["docs/a.md:1", 42],
+  } });
+  assert.deepEqual(pickLists(result), {
+    findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
+    risks: ['{"risk":"lost evidence","likelihood":"low"}'],
+    recommendations: ["keep strings as they are"],
+    evidenceRefs: ["docs/a.md:1", "42"],
+    contractViolations: ["findings[1]: object", "risks[0]: object", "evidenceRefs[1]: number"],
+  });
+  assert.equal(result.status, "done");
+});

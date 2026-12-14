@@ -124,3 +124,80 @@ export function sourceCarrierStats(payload) {
 export function normalizeStringArray(value) {
   return Array.isArray(value) ? value.map((item) => safeText(item, "")).filter(Boolean) : [];
 }
+
+/** The analysis result lists whose items the bridge contract requires to be strings (#2617). */
+export const ANALYSIS_LIST_FIELDS = Object.freeze(["findings", "risks", "recommendations", "evidenceRefs"]);
+/** Longest JSON text kept for one non-string analysis list item (#2617). */
+export const ANALYSIS_LIST_ITEM_MAX_CHARS = 4000;
+/** Most contract-violation entries one analysis result carries (#2617). */
+export const CONTRACT_VIOLATIONS_MAX = 100;
+
+function analysisListItemText(item) {
+  let text;
+  try {
+    text = JSON.stringify(item);
+  } catch {
+    text = undefined;
+  }
+  text = (typeof text === "string" ? text : String(item)).trim();
+  return text.length > ANALYSIS_LIST_ITEM_MAX_CHARS ? `${text.slice(0, ANALYSIS_LIST_ITEM_MAX_CHARS - 1)}…` : text;
+}
+
+function analysisItemKind(item) {
+  if (item === null) return "null";
+  return Array.isArray(item) ? "array" : typeof item;
+}
+
+/**
+ * The four analysis result lists of a bridge or handler response, normalized
+ * in one place for every analysis bridge and the task handler (#2617).
+ *
+ * - A string item is trimmed and an empty one dropped, as before.
+ * - Any other item is kept as its JSON text (capped at
+ *   ANALYSIS_LIST_ITEM_MAX_CHARS) instead of becoming "[object Object]" or
+ *   being dropped, and is recorded as `<field>[<index>]: <kind>`. A null or
+ *   undefined item has no text to keep and is only recorded.
+ * - A present field that is not an array is kept as one item the same way
+ *   and recorded as `<field>: <kind>`.
+ *
+ * The violations come back as `contractViolations` (deduplicated, at most
+ * CONTRACT_VIOLATIONS_MAX entries), and only when there are some. `upstream`
+ * carries the violations a bridge already reported, so the task handler
+ * forwards them; a bridge passes none, because the model's own keys are
+ * never trusted as diagnostics. The status is not changed here: the
+ * finalizer reads `contractViolations` and decides.
+ */
+export function normalizeAnalysisLists(source, upstream = []) {
+  const violations = Array.isArray(upstream)
+    ? upstream.filter((entry) => typeof entry === "string" && entry.trim()).map((entry) => entry.trim())
+    : [];
+  const lists = {};
+  for (const field of ANALYSIS_LIST_FIELDS) {
+    const value = source && typeof source === "object" ? source[field] : undefined;
+    const items = [];
+    const keep = (item) => {
+      if (typeof item === "string") {
+        if (item.trim()) items.push(item.trim());
+        return;
+      }
+      if (item === null || item === undefined) return;
+      const text = analysisListItemText(item);
+      if (text) items.push(text);
+    };
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => {
+        if (typeof item !== "string") violations.push(`${field}[${index}]: ${analysisItemKind(item)}`);
+        keep(item);
+      });
+    } else if (value !== undefined && value !== null) {
+      violations.push(`${field}: ${analysisItemKind(value)}`);
+      keep(value);
+    }
+    lists[field] = items;
+  }
+  const unique = [...new Set(violations)];
+  if (unique.length > CONTRACT_VIOLATIONS_MAX) {
+    unique.splice(CONTRACT_VIOLATIONS_MAX - 1, unique.length, `... ${unique.length - CONTRACT_VIOLATIONS_MAX + 1} more`);
+  }
+  return unique.length > 0 ? { ...lists, contractViolations: unique } : lists;
+}

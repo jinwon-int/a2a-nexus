@@ -57,7 +57,7 @@ import {
 	positiveIntegerEnv,
 	safeText,
 } from "./lib/analysis-source-bundle.mjs";
-import { sourceCarrierStatsFromEnv } from "./lib/source-carriers.mjs";
+import { normalizeAnalysisLists, sourceCarrierStatsFromEnv } from "./lib/source-carriers.mjs";
 import { truncateUtf16Safe, truncateUtf8ToBytesSafe } from "./lib/utf8-byte-budget.mjs";
 
 // #2533: env-rejection warnings name this bridge (positiveIntegerEnv prefix).
@@ -302,11 +302,6 @@ function extractContractJson(stdout) {
 	throw new Error(`danso final answer contained no contract-shaped JSON object (${candidates.length} JSON candidates)`);
 }
 
-function normalizeStringArray(value) {
-	if (!Array.isArray(value)) return [];
-	return value.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim());
-}
-
 function normalizeResponse(parsed) {
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 		throw new Error("danso response JSON must be an object");
@@ -322,15 +317,12 @@ function normalizeResponse(parsed) {
 	return {
 		status: statusRaw,
 		summary: safeText(parsed.summary, statusRaw === "blocked" ? "analysis blocked" : "analysis complete"),
-		findings: normalizeStringArray(parsed.findings),
+		...normalizeAnalysisLists(parsed),
 		// #2351: the structured review-lineage block is validated by the worker
 		// producer; pass it through untouched so a fail verdict can be reported.
 		...(parsed.reviewLineage && typeof parsed.reviewLineage === "object" && !Array.isArray(parsed.reviewLineage)
 		  ? { reviewLineage: parsed.reviewLineage }
 		  : {}),
-		risks: normalizeStringArray(parsed.risks),
-		recommendations: normalizeStringArray(parsed.recommendations),
-		evidenceRefs: normalizeStringArray(parsed.evidenceRefs),
 		...(verdict ? { verdict } : {}),
 		...(safeText(parsed.doneCommentUrl, "") ? { doneCommentUrl: safeText(parsed.doneCommentUrl) } : {}),
 		...(safeText(parsed.blockCommentUrl, "") ? { blockCommentUrl: safeText(parsed.blockCommentUrl) } : {}),

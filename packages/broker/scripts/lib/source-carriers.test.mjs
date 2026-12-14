@@ -3,7 +3,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
+  ANALYSIS_LIST_ITEM_MAX_CHARS,
+  CONTRACT_VIOLATIONS_MAX,
   collectSourceCarrierItems,
+  normalizeAnalysisLists,
   normalizeSourceCarrierFile,
   sourceCarrierContent,
   sourceCarrierPath,
@@ -133,4 +136,63 @@ test("normalizeSourceCarrierFile keeps reason=ok for NaN and sub-1 budgets (#252
   }
   const exhausted = normalizeSourceCarrierFile({ path: "k.md", content: "가나" }, { fallbackRepo: "r", maxFileBytes: 100, remainingBytes: 0 });
   assert.equal(exhausted.reason, "total_budget_exhausted");
+});
+
+// --- analysis result lists (#2617) ---
+
+test("normalizeAnalysisLists keeps non-string items as JSON text and records each one (#2617)", () => {
+  const result = normalizeAnalysisLists({
+    findings: ["plain finding", { id: "F1", claim: "carrier drift", severity: "high" }],
+    risks: [{ risk: "lost evidence", likelihood: "low" }],
+    recommendations: ["  keep strings as they are  "],
+    evidenceRefs: ["docs/a.md:1", 42],
+  });
+  assert.deepEqual(result, {
+    findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
+    risks: ['{"risk":"lost evidence","likelihood":"low"}'],
+    recommendations: ["keep strings as they are"],
+    evidenceRefs: ["docs/a.md:1", "42"],
+    contractViolations: ["findings[1]: object", "risks[0]: object", "evidenceRefs[1]: number"],
+  });
+  assert.equal(JSON.stringify(result).includes("[object Object]"), false);
+});
+
+test("normalizeAnalysisLists leaves a clean result without contractViolations (#2617)", () => {
+  const result = normalizeAnalysisLists({ findings: [" a ", ""], risks: [], recommendations: ["b"], evidenceRefs: ["c"] });
+  assert.deepEqual(result, { findings: ["a"], risks: [], recommendations: ["b"], evidenceRefs: ["c"] });
+  assert.equal(Object.hasOwn(result, "contractViolations"), false);
+  assert.deepEqual(normalizeAnalysisLists(undefined), { findings: [], risks: [], recommendations: [], evidenceRefs: [] });
+});
+
+test("normalizeAnalysisLists records null items and non-array fields instead of dropping them silently (#2617)", () => {
+  const result = normalizeAnalysisLists({ findings: [null, undefined, true], risks: "one risk", recommendations: { action: "x" }, evidenceRefs: null });
+  assert.deepEqual(result.findings, ["true"]);
+  assert.deepEqual(result.risks, ["one risk"]);
+  assert.deepEqual(result.recommendations, ['{"action":"x"}']);
+  assert.deepEqual(result.evidenceRefs, []);
+  assert.deepEqual(result.contractViolations, [
+    "findings[0]: null",
+    "findings[1]: undefined",
+    "findings[2]: boolean",
+    "risks: string",
+    "recommendations: object",
+  ]);
+});
+
+test("normalizeAnalysisLists caps one item's JSON text and the number of violations (#2617)", () => {
+  const long = normalizeAnalysisLists({ findings: [{ text: "x".repeat(ANALYSIS_LIST_ITEM_MAX_CHARS * 2) }] });
+  assert.equal(long.findings[0].length, ANALYSIS_LIST_ITEM_MAX_CHARS);
+  assert.equal(long.findings[0].endsWith("…"), true);
+  const many = normalizeAnalysisLists({ findings: Array.from({ length: CONTRACT_VIOLATIONS_MAX + 20 }, (_, index) => ({ index })) });
+  assert.equal(many.findings.length, CONTRACT_VIOLATIONS_MAX + 20, "every item is still kept");
+  assert.equal(many.contractViolations.length, CONTRACT_VIOLATIONS_MAX);
+  assert.equal(many.contractViolations.at(-1), "... 21 more");
+});
+
+test("normalizeAnalysisLists forwards upstream violations first, deduplicated, and ignores non-strings (#2617)", () => {
+  const result = normalizeAnalysisLists(
+    { findings: ["already text"], risks: [{ late: true }] },
+    ["findings[1]: object", "findings[1]: object", 7, "  "],
+  );
+  assert.deepEqual(result.contractViolations, ["findings[1]: object", "risks[0]: object"]);
 });

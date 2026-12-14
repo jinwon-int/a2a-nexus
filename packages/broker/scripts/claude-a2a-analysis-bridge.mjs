@@ -11,6 +11,7 @@ import {
 } from "./finalizer-tool-policy.mjs";
 import {
   collectSourceCarrierItems,
+  normalizeAnalysisLists,
   sourceCarrierContent,
   sourceCarrierPath,
   sourceCarrierRepo,
@@ -362,11 +363,6 @@ function positiveInteger(value, fallback) {
   return fallback;
 }
 
-function normalizeStringArray(value) {
-  if (!Array.isArray(value)) return [];
-  return value.map((entry) => safeText(entry).trim()).filter(Boolean);
-}
-
 function hasExplicitAnalysisJsonShape(value) {
   return Boolean(
     value &&
@@ -666,15 +662,12 @@ function normalizeResponse(parsed) {
   return {
     status,
     summary: safeText(parsed.summary, status === "blocked" ? "analysis blocked" : "analysis complete"),
-    findings: normalizeStringArray(parsed.findings),
+    ...normalizeAnalysisLists(parsed),
     // #2351: the structured review-lineage block is validated by the worker
     // producer; pass it through untouched so a fail verdict can be reported.
     ...(parsed.reviewLineage && typeof parsed.reviewLineage === "object" && !Array.isArray(parsed.reviewLineage)
       ? { reviewLineage: parsed.reviewLineage }
       : {}),
-    risks: normalizeStringArray(parsed.risks),
-    recommendations: normalizeStringArray(parsed.recommendations),
-    evidenceRefs: normalizeStringArray(parsed.evidenceRefs),
     ...(verdict ? { verdict } : {}),
     ...(verdictLiteral ? { verdictRaw: verdictLiteral } : {}),
     ...(structured ? { structured } : {}),

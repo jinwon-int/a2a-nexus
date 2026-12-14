@@ -2014,3 +2014,22 @@ test("#2533 prose-recovery summary never splits a surrogate pair", () => {
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("object list items are kept as JSON text with contractViolations, never \"[object Object]\" (#2617)", () => {
+  const pickLists = (value) => Object.fromEntries(["findings", "risks", "recommendations", "evidenceRefs", "contractViolations"].map((key) => [key, value[key]]));
+  const payload = runStructuredBridge("claude-a2a-bridge-object-items-", { status: "done", summary: "s", ...{
+    findings: ["plain finding", { id: "F1", claim: "carrier drift", severity: "high" }],
+    risks: [{ risk: "lost evidence", likelihood: "low" }],
+    recommendations: ["  keep strings as they are  "],
+    evidenceRefs: ["docs/a.md:1", 42],
+  } });
+  assert.deepEqual(pickLists(payload), {
+    findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
+    risks: ['{"risk":"lost evidence","likelihood":"low"}'],
+    recommendations: ["keep strings as they are"],
+    evidenceRefs: ["docs/a.md:1", "42"],
+    contractViolations: ["findings[1]: object", "risks[0]: object", "evidenceRefs[1]: number"],
+  });
+  assert.equal(payload.status, "done");
+  assert.equal(JSON.stringify(payload).includes("[object Object]"), false);
+});

@@ -805,6 +805,17 @@ change (the only tightening: a `succeeded` lane whose own marker says
   revision (`A2A_WORKER_BUILD_SHA`, else the generated build-info), not the
   bridge: a script-only bridge sync leaves it unchanged. A bridge swapped
   without a worker restart shows the old digest until the next start.
+- **Contract violations in the lists (#2617).** `findings`, `risks`,
+  `recommendations` and `evidenceRefs` are string arrays; ask for them as
+  strings in the lane message. When a lane's model still returns another
+  shape (an object, an array, a number, a non-array field), every analysis
+  bridge and the task handler keep the item as its JSON text (capped at 4,000
+  characters; null items have none) instead of `"[object Object]"` or dropping
+  it, and the lane output carries `contractViolations`, for example
+  `["findings[1]: object", "risks: string"]`. The lane status is not changed:
+  read the violations, check whether the lane message asked for objects, and
+  decide whether the lane counts. Workers on a bridge build before this
+  change still lose those items silently.
 - **Diversity.** The gate's `diversity` block measures pairwise line Jaccard
   over `findings ∪ risks ∪ recommendations` (whitespace-normalized sets) of the
   lanes that counted toward quorum: `n`, `n_distinct`, `mean_line_jaccard`,

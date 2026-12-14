@@ -895,3 +895,21 @@ test("piri output schema admits the reviewLineage block with the broker's findin
 	assert.deepEqual(item.category.enum, union("FindingCategory"));
 	assert.equal(block.properties.resolvedFindingIds.items.pattern, "^F-[0-9]+$");
 });
+
+test("piri normalizeResponse keeps object list items and reports contractViolations (#2617)", () => {
+	const pickLists = (value) => Object.fromEntries(["findings", "risks", "recommendations", "evidenceRefs", "contractViolations"].map((key) => [key, value[key]]));
+	const result = __test.normalizeResponse({ status: "done", summary: "s", ...{
+	  findings: ["plain finding", { id: "F1", claim: "carrier drift", severity: "high" }],
+	  risks: [{ risk: "lost evidence", likelihood: "low" }],
+	  recommendations: ["  keep strings as they are  "],
+	  evidenceRefs: ["docs/a.md:1", 42],
+	} });
+	assert.deepEqual(pickLists(result), {
+	  findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
+	  risks: ['{"risk":"lost evidence","likelihood":"low"}'],
+	  recommendations: ["keep strings as they are"],
+	  evidenceRefs: ["docs/a.md:1", "42"],
+	  contractViolations: ["findings[1]: object", "risks[0]: object", "evidenceRefs[1]: number"],
+	});
+	assert.equal(result.status, "done", "the status is not changed by a contract violation");
+});
