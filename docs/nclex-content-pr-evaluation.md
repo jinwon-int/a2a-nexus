@@ -257,6 +257,12 @@ T2 리뷰 레인을 review lineage에 묶으면, 리뷰어 워커가 끝날 때 
   3. 수정으로 새 head가 오면 lineage를 새로 만들지 않습니다. 같은 record로 `correct --record <record> --generation-ref <수정 커밋/코멘트 ref> --head <new head> --repo <checkout>`를 실행한 뒤 재리뷰 레인에 같은 record를 씁니다.
      - 기본 예산은 correction 1세대(`maxCorrectionGenerations: 1`)입니다. 1세대가 수락된 뒤 새 head에서 다시 fail이 나면 lineage가 `blocked_needs_operator`가 되고, 다음 `correct`는 `transition_rejected`로 기록됩니다. 이때 `correct`는 `finalized: true`로 exit 1을 내고 record의 pending을 정리합니다. binding은 마지막으로 수락된 head에 남으므로, 이후 레인에 그 record를 붙이면 head가 맞지 않는 binding이 실립니다. 그 PR의 이후 라운드는 bind하지 않습니다(#2443, nclex#760 5차 사례).
      - `idempotency_conflict`로 pending이 풀리지 않으면 lineage를 확인한 뒤 `correct --record <record> --generation-ref <pending ref> --abandon-pending`으로 record만 정리합니다. 브로커는 바뀌지 않습니다.
+     - **`correct` 전 확인 — 현행 운영 규칙 (#2614, 2026-12-15 결정)**: 아래 세 경우는 지금 코드에서 `correct`가 구조적으로 거부됩니다. 그때는 `correct`를 하지 않고, 재리뷰 레인을 **lineage 없이**(`reviewLineageRecord` 없이) 보냅니다. lineage는 record 모드(관측 전용)라 `a2a/receipts`와 머지 판정에는 영향이 없습니다.
+       - **상태**: `GET /review-lineages/<lineageId>`의 `state`가 `correction_pending`(BLOCK 보고 뒤)일 때만 `correct`합니다. `passed`(PASS 뒤 minor 수정)나 `reviewing_initial`(보고 없이 끝난 레인)은 `transition_rejected`가 됩니다.
+       - **main 병합**: lineage 생성 뒤 PR이 main을 병합했으면(update-branch 포함) `correct`하지 않습니다. 정정 diff를 lineage의 contract base 기준으로 다시 계산하므로, main 쪽 파일이 `pathsChanged`에 섞여 scope drift로 거부됩니다. nclex는 main이 전진할 때마다 update-branch가 사실상 필요하므로 이 경우가 흔합니다.
+       - **ref는 lineage마다 다르게**: 같은 `--generation-ref`를 역할별 lineage 여러 개에 쓰면 두 번째부터 `idempotency_conflict`가 됩니다(source identity에 lineageId가 없음). `<수정 커밋 sha>:<role>`처럼 역할마다 다르게 줍니다.
+       - 남은 `pendingCorrection`은 위의 `--abandon-pending`으로 정리합니다.
+     - **근본 수정의 재개 조건**: #2614의 제안 1(정정 diff를 현재 merge-base 기준으로 계산하고 브로커는 선언 경로 대비로 판정)과 제안 4(correction source identity에 lineageId 포함)는 코드로 고치지 않고 보류했습니다. 이 기록을 소비하던 scorecard(#2274)가 2026-11-08에 닫혔고 집계도 멈췄기 때문입니다. **scorecard를 다시 돌리거나 lineage 기록을 다른 판단에 쓰기 시작하면**, 정정 세대가 있는 lineage가 빠지거나 scope drift로 기록되므로 그 전에 제안 1·4를 먼저 고칩니다.
 - **bind하지 않는 경우**: 같은 (PR, head, 역할)에서 **이미 review-report가 나간 뒤의 재실행**은 bind하지 않습니다. 다시 bind하면 reviewer run이 부풀어 예산 데이터가 왜곡됩니다. 인프라 실패로 보고가 없었던 재실행은 같은 record로 bind해도 됩니다. 리뷰어 워커를 바꿔야 하면 operator가 `replace-reviewer --record <record> --decision-ref <ref>`로 기록합니다(예산은 초기화되지 않음).
 - **확인**: 워커 로그의 `"event":"review_lineage_report"` 줄(outcome `reported|skipped|rejected|failed`)과 `GET /review-lineages/<lineageId>`로 확인합니다.
 - **범위 밖**: broker 다중 리뷰어 quorum, enforce 모드, `DEFAULT_LINEAGE_BUDGET` 변경, T1 확대는 각각 별도 승인 대상입니다.
