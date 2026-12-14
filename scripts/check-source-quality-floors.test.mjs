@@ -10,12 +10,18 @@ import ts from 'typescript';
 import {
   ASYNC_SAFETY_PACKAGES,
   FLOOR_SCHEMA,
+  LOWER_FILE_CEILINGS_FLAG,
   classifyFile,
+  collectFileLineCounts,
   collectFloatingPromises,
   collectMeasured,
+  countLines,
   countUnsafeSuppressions,
+  evaluateFileLineCeilings,
   evaluateFloatingPromiseFloor,
   evaluateFloor,
+  isLineCeilingScope,
+  lowerFileLineCeilings,
   parseAsyncSafetyScope,
 } from './check-source-quality-floors.mjs';
 import { analyzeProject, isProductionSource } from './lib/async-safety.mjs';
@@ -289,44 +295,51 @@ function runGit(root, args) {
   assert.equal(result.status, 0, result.stderr);
 }
 
+// Minimal workspace the CLI can run against: a tsconfig and one safe module per
+// async-safety package, plus the floor manifest. Callers add their own files
+// before `git add` makes them tracked.
+function writeFloorFixtureWorkspace(root, floors) {
+  fs.mkdirSync(path.join(root, 'docs/ops'), { recursive: true });
+  for (const packageRel of ASYNC_SAFETY_PACKAGES) {
+    const packageRoot = path.join(root, packageRel);
+    const packageSource = path.join(packageRoot, 'src');
+    fs.mkdirSync(packageSource, { recursive: true });
+    fs.writeFileSync(
+      path.join(packageRoot, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          skipLibCheck: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+    );
+    const probe = path.join(packageSource, 'async-safety-probe.ts');
+    if (!fs.existsSync(probe)) fs.writeFileSync(probe, 'export const safe = true;\n');
+  }
+  fs.writeFileSync(
+    path.join(root, 'docs/ops/source-quality-floors.json'),
+    JSON.stringify({ $schema: FLOOR_SCHEMA, floors }, null, 2),
+  );
+}
+
+const EMPTY_LINE_CEILINGS = Object.freeze({ newFileMax: 1500, ceilings: {} });
+
 test('tracked src/tmp and symlinked source are counted and a matching nonzero floor passes the CLI', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'a2a-source-floor-e2e-'));
   try {
     const sourceDir = path.join(root, 'packages/docker-runner/src');
     fs.mkdirSync(path.join(sourceDir, 'tmp'), { recursive: true });
-    fs.mkdirSync(path.join(root, 'docs/ops'), { recursive: true });
     fs.writeFileSync(path.join(sourceDir, 'tmp/probe.ts'), '// @ts-ignore\nconst first: string = 1;\n');
     fs.writeFileSync(path.join(sourceDir, 'hermes-symlink-target.txt'), '// @ts-ignore\nconst second: string = 2;\n');
     fs.symlinkSync('hermes-symlink-target.txt', path.join(sourceDir, 'hermes-symlink-probe.ts'));
-    for (const packageRel of ASYNC_SAFETY_PACKAGES) {
-      const packageRoot = path.join(root, packageRel);
-      const packageSource = path.join(packageRoot, 'src');
-      fs.mkdirSync(packageSource, { recursive: true });
-      fs.writeFileSync(
-        path.join(packageRoot, 'tsconfig.json'),
-        JSON.stringify({
-          compilerOptions: {
-            target: 'ES2022',
-            module: 'NodeNext',
-            moduleResolution: 'NodeNext',
-            skipLibCheck: true,
-          },
-          include: ['src/**/*.ts'],
-        }),
-      );
-      const probe = path.join(packageSource, 'async-safety-probe.ts');
-      if (!fs.existsSync(probe)) fs.writeFileSync(probe, 'export const safe = true;\n');
-    }
-    fs.writeFileSync(
-      path.join(root, 'docs/ops/source-quality-floors.json'),
-      JSON.stringify({
-        $schema: FLOOR_SCHEMA,
-        floors: {
-          unsafeSuppressions: { max: 2 },
-          floatingPromises: { max: 0, packages: [...ASYNC_SAFETY_PACKAGES] },
-        },
-      }),
-    );
+    writeFloorFixtureWorkspace(root, {
+      unsafeSuppressions: { max: 2 },
+      floatingPromises: { max: 0, packages: [...ASYNC_SAFETY_PACKAGES] },
+      fileLineCeilings: EMPTY_LINE_CEILINGS,
+    });
     runGit(root, ['init', '-q']);
     runGit(root, ['add', '.']);
 
@@ -362,5 +375,218 @@ test('no package CI parity route re-runs the workspace floor analysis (#2085)', 
       [],
       `${surface}: package CI parity must not duplicate the workspace floor analysis`,
     );
+  }
+});
+
+// --- File line-ceiling floor (#2619) -----------------------------------------
+
+function lineFloorManifest(newFileMax, ceilings) {
+  return { $schema: FLOOR_SCHEMA, floors: { fileLineCeilings: { newFileMax, ceilings } } };
+}
+
+test('line-ceiling scope covers production code under src, package scripts and scripts/', () => {
+  assert.equal(isLineCeilingScope('packages/broker/src/core/broker.ts'), true);
+  assert.equal(isLineCeilingScope('packages/broker/src/retrieval/web-retrieval-contract.mjs'), true);
+  assert.equal(isLineCeilingScope('packages/broker/scripts/a2a-task-handler.mjs'), true);
+  assert.equal(isLineCeilingScope('packages/broker/scripts/lib/source-carriers.mjs'), true);
+  assert.equal(isLineCeilingScope('scripts/release-gate.mjs'), true);
+  assert.equal(isLineCeilingScope('scripts/lib/doc-check.mjs'), true);
+  assert.equal(isLineCeilingScope('packages\\broker\\src\\core\\broker.ts'), true);
+  assert.equal(isLineCeilingScope('.\\scripts\\release-gate.mjs'), true);
+  // Tests, declarations, generated output, archives and non-code stay out.
+  assert.equal(isLineCeilingScope('packages/broker/src/core/broker.test.ts'), false);
+  assert.equal(isLineCeilingScope('packages/broker/scripts/a2a-task-handler.test.mjs'), false);
+  assert.equal(isLineCeilingScope('packages/broker/src/test/helpers.ts'), false);
+  assert.equal(isLineCeilingScope('packages/broker/src/types.d.ts'), false);
+  assert.equal(isLineCeilingScope('packages/broker/dist/server.js'), false);
+  assert.equal(isLineCeilingScope('scripts/archive/old-check.mjs'), false);
+  assert.equal(isLineCeilingScope('scripts/release-gate-manifest.json'), false);
+  assert.equal(isLineCeilingScope('docs/examples/demo.mjs'), false);
+  assert.equal(isLineCeilingScope('packages/broker/fixtures/terminal-brief/case.mjs'), false);
+});
+
+test('countLines matches wc -l, counts an unterminated last line, and treats CRLF and lone CR as one break', () => {
+  assert.equal(countLines(''), 0);
+  assert.equal(countLines('a\n'), 1);
+  assert.equal(countLines('a\nb\n'), 2);
+  assert.equal(countLines('a\nb'), 2);
+  assert.equal(countLines('\n\n'), 2);
+  assert.equal(countLines('a\r\nb\r\n'), 2);
+  assert.equal(countLines('a\rb\rc'), 3);
+  assert.equal(countLines('a\rb\r'), 2);
+});
+
+test('line ceilings pass at or below the ceiling and only note the headroom', () => {
+  const manifest = lineFloorManifest(10, { 'scripts/big.mjs': 20 });
+  assert.deepEqual(
+    evaluateFileLineCeilings([{ file: 'scripts/big.mjs', lines: 20 }, { file: 'scripts/small.mjs', lines: 10 }], manifest),
+    { ok: true, failures: [], notes: [] },
+  );
+  const shrunk = evaluateFileLineCeilings([{ file: 'scripts/big.mjs', lines: 15 }], manifest);
+  assert.equal(shrunk.ok, true);
+  assert.deepEqual(shrunk.notes, ['scripts/big.mjs: 15/20 lines, 5 below its ceiling']);
+});
+
+test('line ceilings fail when a pinned file grows or a new file passes newFileMax', () => {
+  const manifest = lineFloorManifest(10, { 'scripts/big.mjs': 20 });
+  const grown = evaluateFileLineCeilings([{ file: 'scripts/big.mjs', lines: 21 }], manifest);
+  assert.equal(grown.ok, false);
+  assert.match(grown.failures[0], /scripts\/big\.mjs: 21 lines exceeds its ceiling 20 \(\+1\)/);
+  const added = evaluateFileLineCeilings(
+    [{ file: 'scripts/big.mjs', lines: 20 }, { file: 'scripts/new.mjs', lines: 11 }],
+    manifest,
+  );
+  assert.equal(added.ok, false);
+  assert.match(added.failures[0], /scripts\/new\.mjs: 11 lines exceeds newFileMax 10/);
+});
+
+test('line ceilings fail on stale entries: missing file, or file now within newFileMax', () => {
+  const manifest = lineFloorManifest(10, { 'scripts/gone.mjs': 30, 'scripts/split.mjs': 40 });
+  const result = evaluateFileLineCeilings([{ file: 'scripts/split.mjs', lines: 9 }], manifest);
+  assert.equal(result.ok, false);
+  assert.equal(result.failures.length, 2);
+  assert.match(result.failures.join('\n'), /scripts\/split\.mjs: 9 lines is within newFileMax 10; drop its ceiling entry/);
+  assert.match(result.failures.join('\n'), /scripts\/gone\.mjs: ceiling entry names a file that is not tracked in scope/);
+});
+
+test('line ceilings fail closed on a malformed floor', () => {
+  const counts = [{ file: 'scripts/a.mjs', lines: 1 }];
+  assert.equal(evaluateFileLineCeilings(counts, null).ok, false);
+  assert.equal(evaluateFileLineCeilings(counts, { floors: {} }).ok, false);
+  assert.equal(evaluateFileLineCeilings(counts, lineFloorManifest(0, {})).ok, false);
+  assert.equal(evaluateFileLineCeilings(counts, lineFloorManifest(10, [])).ok, false);
+  const notInteger = evaluateFileLineCeilings([{ file: 'scripts/b.mjs', lines: 12 }], lineFloorManifest(10, { 'scripts/b.mjs': '12' }));
+  assert.equal(notInteger.ok, false);
+  assert.match(notInteger.failures[0], /ceiling must be an integer above newFileMax 10/);
+  const atMax = evaluateFileLineCeilings([{ file: 'scripts/b.mjs', lines: 10 }], lineFloorManifest(10, { 'scripts/b.mjs': 10 }));
+  assert.equal(atMax.ok, false);
+});
+
+test('lowering ceilings only lowers or drops entries and never adds or raises one', () => {
+  const manifest = lineFloorManifest(10, {
+    'scripts/z-shrunk.mjs': 50,
+    'scripts/a-grown.mjs': 20,
+    'scripts/gone.mjs': 30,
+    'scripts/split.mjs': 40,
+  });
+  const counts = [
+    { file: 'scripts/a-grown.mjs', lines: 25 },
+    { file: 'scripts/new-big.mjs', lines: 99 },
+    { file: 'scripts/split.mjs', lines: 8 },
+    { file: 'scripts/z-shrunk.mjs', lines: 31 },
+  ];
+  const { ceilings, changes } = lowerFileLineCeilings(counts, manifest);
+  assert.deepEqual(ceilings, { 'scripts/a-grown.mjs': 20, 'scripts/z-shrunk.mjs': 31 });
+  assert.deepEqual(Object.keys(ceilings), ['scripts/a-grown.mjs', 'scripts/z-shrunk.mjs']);
+  assert.deepEqual(changes, [
+    'scripts/gone.mjs: dropped (not tracked in scope)',
+    'scripts/split.mjs: dropped (8 lines is within newFileMax 10)',
+    'scripts/z-shrunk.mjs: 50 -> 31',
+  ]);
+  // The grown and the new big file still fail after lowering: lowering is not a bypass.
+  const after = evaluateFileLineCeilings(counts, lineFloorManifest(10, ceilings));
+  assert.equal(after.ok, false);
+  assert.match(after.failures.join('\n'), /a-grown\.mjs: 25 lines exceeds its ceiling 20/);
+  assert.match(after.failures.join('\n'), /new-big\.mjs: 99 lines exceeds newFileMax 10/);
+  assert.throws(() => lowerFileLineCeilings(counts, { floors: {} }), /fileLineCeilings/);
+});
+
+test('the CLI enforces line ceilings and --lower-file-ceilings ratchets the manifest down', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'a2a-line-ceiling-e2e-'));
+  try {
+    const big = 'packages/broker/scripts/big-handler.mjs';
+    fs.mkdirSync(path.join(root, 'packages/broker/scripts'), { recursive: true });
+    fs.writeFileSync(path.join(root, big), 'export const a = 1;\n'.repeat(12));
+    fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'scripts/small.mjs'), 'export const b = 2;\n');
+    fs.writeFileSync(path.join(root, 'scripts/untracked-huge.mjs'), 'x\n'.repeat(99));
+    writeFloorFixtureWorkspace(root, {
+      unsafeSuppressions: { max: 0 },
+      floatingPromises: { max: 0, packages: [...ASYNC_SAFETY_PACKAGES] },
+      fileLineCeilings: { newFileMax: 10, measuredAt: '2000-01-01', ceilings: { [big]: 15 } },
+    });
+    runGit(root, ['init', '-q']);
+    runGit(root, ['add', '.']);
+    runGit(root, ['rm', '-q', '--cached', 'scripts/untracked-huge.mjs']);
+
+    assert.deepEqual(
+      collectFileLineCounts(root).filter(({ file }) => file.endsWith('.mjs')),
+      [
+        { file: big, lines: 12 },
+        { file: 'scripts/small.mjs', lines: 1 },
+      ],
+    );
+
+    const pass = spawnSync(process.execPath, [CHECKER], { cwd: root, encoding: 'utf8' });
+    assert.equal(pass.status, 0, pass.stderr || pass.stdout);
+    assert.match(pass.stdout, /file-line-ceilings newFileMax=10 pinned=1/);
+    assert.match(pass.stdout, /big-handler\.mjs: 12\/15 lines, 3 below its ceiling/);
+
+    const lowered = spawnSync(process.execPath, [CHECKER, LOWER_FILE_CEILINGS_FLAG], { cwd: root, encoding: 'utf8' });
+    assert.equal(lowered.status, 0, lowered.stderr || lowered.stdout);
+    assert.match(lowered.stdout, /file line ceilings lowered: 1 change/);
+    const written = JSON.parse(fs.readFileSync(path.join(root, 'docs/ops/source-quality-floors.json'), 'utf8'));
+    assert.deepEqual(written.floors.fileLineCeilings.ceilings, { [big]: 12 });
+    assert.equal(written.floors.unsafeSuppressions.max, 0);
+    assert.match(written.floors.fileLineCeilings.measuredAt, /^\d{4}-\d{2}-\d{2}$/);
+    assert.notEqual(written.floors.fileLineCeilings.measuredAt, '2000-01-01');
+
+    // A second lowering finds nothing to change and leaves the file, measuredAt included, untouched.
+    const before = fs.readFileSync(path.join(root, 'docs/ops/source-quality-floors.json'), 'utf8');
+    const again = spawnSync(process.execPath, [CHECKER, LOWER_FILE_CEILINGS_FLAG], { cwd: root, encoding: 'utf8' });
+    assert.equal(again.status, 0, again.stderr || again.stdout);
+    assert.match(again.stdout, /file line ceilings lowered: 0 change/);
+    assert.equal(fs.readFileSync(path.join(root, 'docs/ops/source-quality-floors.json'), 'utf8'), before);
+
+    fs.appendFileSync(path.join(root, big), 'export const grown = 3;\n');
+    const grown = spawnSync(process.execPath, [CHECKER], { cwd: root, encoding: 'utf8' });
+    assert.equal(grown.status, 1);
+    assert.match(grown.stderr, /big-handler\.mjs: 13 lines exceeds its ceiling 12 \(\+1\)/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('--lower-file-ceilings writes nothing when line counting fails or the arguments are invalid (#2619 review)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'a2a-line-ceiling-nowrite-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'a2a-line-ceiling-outside-'));
+  try {
+    const big = 'scripts/big.mjs';
+    fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(root, big), 'export const a = 1;\n'.repeat(12));
+    writeFloorFixtureWorkspace(root, {
+      unsafeSuppressions: { max: 0 },
+      floatingPromises: { max: 0, packages: [...ASYNC_SAFETY_PACKAGES] },
+      fileLineCeilings: { newFileMax: 10, measuredAt: '2000-01-01', ceilings: { [big]: 15 } },
+    });
+    runGit(root, ['init', '-q']);
+    runGit(root, ['add', '.']);
+    const manifestPath = path.join(root, 'docs/ops/source-quality-floors.json');
+    const original = fs.readFileSync(manifestPath, 'utf8');
+
+    // Invalid arguments: the usage error comes before any write.
+    const badArgs = spawnSync(process.execPath, [CHECKER, '--package', 'packages/unknown', LOWER_FILE_CEILINGS_FLAG], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(badArgs.status, 1);
+    assert.match(badArgs.stderr, /--lower-file-ceilings wrote nothing/);
+    assert.equal(fs.readFileSync(manifestPath, 'utf8'), original);
+
+    // Counting fails on a tracked symlink that leaves the repository; the
+    // manifest keeps every ceiling instead of being rewritten with none.
+    fs.writeFileSync(path.join(outside, 'escape.mjs'), 'export const e = 1;\n');
+    fs.symlinkSync(path.join(outside, 'escape.mjs'), path.join(root, 'scripts/escape.mjs'));
+    runGit(root, ['add', 'scripts/escape.mjs']);
+    assert.throws(() => collectFileLineCounts(root), /tracked code symlink resolves outside the repository/);
+    const failed = spawnSync(process.execPath, [CHECKER, LOWER_FILE_CEILINGS_FLAG], { cwd: root, encoding: 'utf8' });
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /file line counting failed closed/);
+    assert.match(failed.stderr, /--lower-file-ceilings wrote nothing/);
+    assert.doesNotMatch(failed.stderr, /ceiling entry names a file that is not tracked/);
+    assert.equal(fs.readFileSync(manifestPath, 'utf8'), original);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   }
 });

@@ -46,6 +46,8 @@ Use [`docs/ops/script-surface-entrypoints.md`](docs/ops/script-surface-entrypoin
 
 Focused checks are fast feedback. A public/release/package candidate still needs the explicit public-readiness and secret/history scans, and no validation command authorizes publication, deployment, provider sends, DB/outbox/ACK/replay mutation, or secret movement.
 
+**File length.** The PR check includes a file line ceiling (#2619): production code under `packages/<pkg>/src`, `packages/<pkg>/scripts` and `scripts/` may not exceed 1,500 lines, and the files that already did are pinned at their size in `docs/ops/source-quality-floors.json`. Put new behavior in a new module instead of growing a pinned file. When a change shrinks a pinned file, `node scripts/check-source-quality-floors.mjs --lower-file-ceilings` lowers its ceiling. If an urgent fix cannot avoid growing a pinned file, raise that one ceiling in the same PR, say why in the PR body, and link a follow-up issue for the split; the checker does not stop a raise, so review does.
+
 ## A2A Spec-First Change Protocol
 
 Medium and large A2A changes must start from a lightweight spec-first workflow before implementation. This is a documentation and operating layer; it does not authorize production deploys, Gateway restarts, live canaries, DB/outbox mutations, manual Terminal Brief ACK/replay, releases, secret movement, or visibility changes.
