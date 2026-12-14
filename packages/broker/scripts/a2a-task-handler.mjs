@@ -14,7 +14,7 @@ import {
   resolveWorkerModelInputs,
   resolveWorkerThinkingInput,
 } from "./worker-model-policy.mjs";
-import { sourceCarrierStats } from "./lib/source-carriers.mjs";
+import { normalizeAnalysisLists, sourceCarrierStats } from "./lib/source-carriers.mjs";
 import { payloadWithRetrievalSnapshotSourceCarriers } from "./lib/retrieval-snapshot-carriers.mjs";
 import { normalizeAnalysisExecutionTelemetry, parseExecutionTelemetryLine } from "./lib/analysis-execution-telemetry.mjs";
 import { normalizeIssueLink, normalizePatchTitle } from "./lib/patch-pr-metadata.mjs";
@@ -1879,7 +1879,7 @@ function runOpenClawAnalysisBridgeOnce(task, env = process.env, sessionId) {
     analysisSummary,
     ...bridgeTelemetry,
     analysisStatus: status,
-    findings: normalizeStringArray(response.findings),
+    ...normalizeAnalysisLists(response, response.contractViolations),
     // #2351: forwarded only for lineage-bound review lanes; the worker
     // producer validates it before anything reaches the lineage.
     ...(isLineageBoundReview(task) && response.reviewLineage && typeof response.reviewLineage === "object" && !Array.isArray(response.reviewLineage)
@@ -1893,9 +1893,6 @@ function runOpenClawAnalysisBridgeOnce(task, env = process.env, sessionId) {
     ...(response.structured && typeof response.structured === "object" && !Array.isArray(response.structured)
       ? { structured: response.structured }
       : {}),
-    risks: normalizeStringArray(response.risks),
-    recommendations: normalizeStringArray(response.recommendations),
-    evidenceRefs: normalizeStringArray(response.evidenceRefs),
     ...(response.sourceProjection && typeof response.sourceProjection === "object" && !Array.isArray(response.sourceProjection) ? { sourceProjection: response.sourceProjection } : {}),
     recoverySource: normalizedAnalysisRecoverySource(response.recoverySource),
     sourceCarrierStats: bridgeFiles.sourceCarrierStats,

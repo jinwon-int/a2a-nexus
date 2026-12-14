@@ -2014,3 +2014,42 @@ test("#2533 prose-recovery summary never splits a surrogate pair", () => {
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("object list items are kept as JSON text with contractViolations, never \"[object Object]\" (#2617)", () => {
+  const pickLists = (value) => Object.fromEntries(["findings", "risks", "recommendations", "evidenceRefs", "contractViolations"].map((key) => [key, value[key]]));
+  const payload = runStructuredBridge("claude-a2a-bridge-object-items-", { status: "done", summary: "s", ...{
+    findings: ["plain finding", { id: "F1", claim: "carrier drift", severity: "high" }],
+    risks: [{ risk: "lost evidence", likelihood: "low" }],
+    recommendations: ["  keep strings as they are  "],
+    evidenceRefs: ["docs/a.md:1", 42],
+    contractViolations: ["findings[7]: object"],
+  } });
+  assert.deepEqual(pickLists(payload), {
+    findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
+    risks: ['{"risk":"lost evidence","likelihood":"low"}'],
+    recommendations: ["keep strings as they are"],
+    evidenceRefs: ["docs/a.md:1", "42"],
+    contractViolations: ["findings[1]: object", "risks[0]: object", "evidenceRefs[1]: number"],
+  });
+  assert.equal(payload.status, "done");
+  assert.equal(JSON.stringify(payload).includes("[object Object]"), false);
+});
+
+test("a non-array analysis list still fails the Claude bridge's schema check (#2617 documents this)", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-a2a-bridge-non-array-"));
+  try {
+    const analysis = { status: "done", summary: "s", findings: [], risks: "one risk", recommendations: [], evidenceRefs: [] };
+    const fakeClaudePath = stubClaude(tempDir, [
+      `const analysis = ${JSON.stringify(analysis)};`,
+      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(analysis) }));",
+    ]);
+    const result = spawnSync(bridgePath, bridgeArgs("Payload JSON:\n" + JSON.stringify({ mode: "analysis-only", sourceOnly: true })), {
+      encoding: "utf8",
+      env: { ...process.env, A2A_CLAUDE_MODEL: "", A2A_CLAUDE_EFFORT: "", A2A_CLAUDE_CODE_BIN: fakeClaudePath },
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /invalid Claude analysis JSON schema|valid analysis JSON/i);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

@@ -10,6 +10,7 @@ import { HERMES_FINALIZER_TOOLSETS } from "./finalizer-tool-policy.mjs";
 
 import {
   collectSourceCarrierItems,
+  normalizeAnalysisLists,
   normalizeSourceCarrierFile,
   sourceCarrierContent,
 } from "./lib/source-carriers.mjs";
@@ -668,11 +669,6 @@ function extractJsonFromLooseText(text) {
   throw new Error(lastError || "response did not contain valid JSON");
 }
 
-function normalizeStringArray(value) {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim());
-}
-
 function resolveHermesModelRequest(openClawModel, env) {
   const explicitAnalysisProvider = safeText(env.A2A_HERMES_ANALYSIS_PROVIDER, "");
   const genericProvider = safeText(env.HERMES_PROVIDER, "");
@@ -1215,15 +1211,12 @@ function normalizeResponse(parsed, diagnostics = {}) {
   return {
     status,
     summary: safeText(parsed.summary, status === "blocked" ? "analysis blocked" : "analysis complete"),
-    findings: normalizeStringArray(parsed.findings),
+    ...normalizeAnalysisLists(parsed),
     // #2351: the structured review-lineage block is validated by the worker
     // producer; pass it through untouched so a fail verdict can be reported.
     ...(parsed.reviewLineage && typeof parsed.reviewLineage === "object" && !Array.isArray(parsed.reviewLineage)
       ? { reviewLineage: parsed.reviewLineage }
       : {}),
-    risks: normalizeStringArray(parsed.risks),
-    recommendations: normalizeStringArray(parsed.recommendations),
-    evidenceRefs: normalizeStringArray(parsed.evidenceRefs),
     ...(recoverySource ? { recoverySource } : {}),
     ...(safeText(parsed.doneCommentUrl, "") ? { doneCommentUrl: safeText(parsed.doneCommentUrl) } : {}),
     ...(safeText(parsed.blockCommentUrl, "") ? { blockCommentUrl: safeText(parsed.blockCommentUrl) } : {}),

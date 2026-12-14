@@ -522,3 +522,22 @@ test("danso source-bundle limit warnings use the danso prefix (#2535)", () => {
 	]);
 	assert.equal(captured.includes("junk-"), false);
 });
+
+test("danso normalizeResponse keeps object list items and reports contractViolations (#2617)", () => {
+	const pickLists = (value) => Object.fromEntries(["findings", "risks", "recommendations", "evidenceRefs", "contractViolations"].map((key) => [key, value[key]]));
+	const result = __test.normalizeResponse({ status: "done", summary: "s", ...{
+	  findings: ["plain finding", { id: "F1", claim: "carrier drift", severity: "high" }],
+	  risks: [{ risk: "lost evidence", likelihood: "low" }],
+	  recommendations: ["  keep strings as they are  "],
+	  evidenceRefs: ["docs/a.md:1", 42],
+	  contractViolations: ["findings[7]: object"],
+	} });
+	assert.deepEqual(pickLists(result), {
+	  findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
+	  risks: ['{"risk":"lost evidence","likelihood":"low"}'],
+	  recommendations: ["keep strings as they are"],
+	  evidenceRefs: ["docs/a.md:1", "42"],
+	  contractViolations: ["findings[1]: object", "risks[0]: object", "evidenceRefs[1]: number"],
+	});
+	assert.equal(result.status, "done", "the status is not changed by a contract violation");
+});

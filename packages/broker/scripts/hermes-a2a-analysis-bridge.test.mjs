@@ -1973,3 +1973,37 @@ test("#2518 Hermes bridge without a state.db usage row keeps the pre-#2518 failu
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("Hermes bridge keeps object list items and reports contractViolations instead of dropping them (#2617)", () => {
+  const pickLists = (value) => Object.fromEntries(["findings", "risks", "recommendations", "evidenceRefs", "contractViolations"].map((key) => [key, value[key]]));
+  const tempDir = mkdtempSync(join(tmpdir(), "hermes-a2a-bridge-object-items-"));
+  const fakeHermesPath = join(tempDir, "fake-hermes.mjs");
+  try {
+    const analysis = { status: "done", summary: "s", ...{
+      findings: ["plain finding", { id: "F1", claim: "carrier drift", severity: "high" }],
+      risks: [{ risk: "lost evidence", likelihood: "low" }],
+      recommendations: ["  keep strings as they are  "],
+      evidenceRefs: ["docs/a.md:1", 42],
+      contractViolations: ["findings[7]: object"],
+    } };
+    writeFileSync(fakeHermesPath, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(JSON.stringify(analysis))});\n`);
+    chmodSync(fakeHermesPath, 0o755);
+    const message = "Payload JSON:\n" + JSON.stringify({ mode: "analysis-only", noLive: true, sourceOnly: true });
+    const result = spawnSync(process.execPath, openClawArgs(message), {
+      encoding: "utf8",
+      env: { ...process.env, HERMES_BIN: fakeHermesPath },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const payload = JSON.parse(JSON.parse(result.stdout).payloads[0]?.text);
+    assert.deepEqual(pickLists(payload), {
+      findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
+      risks: ['{"risk":"lost evidence","likelihood":"low"}'],
+      recommendations: ["keep strings as they are"],
+      evidenceRefs: ["docs/a.md:1", "42"],
+      contractViolations: ["findings[1]: object", "risks[0]: object", "evidenceRefs[1]: number"],
+    });
+    assert.equal(payload.status, "done");
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});

@@ -34,6 +34,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildClaudeFinalizerToolArgs } from "./finalizer-tool-policy.mjs";
+import { normalizeAnalysisLists } from "./lib/source-carriers.mjs";
 import { buildClaudeRuntimeArgs } from "./lib/claude-runtime-flags.mjs";
 import { buildClaudeIsolationArgs, buildClaudeIsolationArgsForUntrustedCwd } from "./lib/claude-session-isolation.mjs";
 import {
@@ -799,10 +800,7 @@ function normalizeAnalysisResponse(parsed) {
   return {
     status,
     summary: safeText(parsed.summary, status === "blocked" ? "analysis blocked" : "analysis complete"),
-    findings: normalizeStringArray(parsed.findings),
-    risks: normalizeStringArray(parsed.risks),
-    recommendations: normalizeStringArray(parsed.recommendations),
-    evidenceRefs: normalizeStringArray(parsed.evidenceRefs),
+    ...normalizeAnalysisLists(parsed),
     recoverySource: safeText(parsed.recoverySource, "direct_stdout"),
     ...(safeText(parsed.doneCommentUrl, "") ? { doneCommentUrl: safeText(parsed.doneCommentUrl) } : {}),
     ...(safeText(parsed.blockCommentUrl, "") ? { blockCommentUrl: safeText(parsed.blockCommentUrl) } : {}),
@@ -2983,6 +2981,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 // side-effect-free (main() only runs when invoked as the entrypoint above), so
 // these can be exercised directly instead of only through a spawned process.
 export const __test = Object.freeze({
+  normalizeAnalysisResponse,
   childOutputExcerpt,
   toolError,
   firstSentence,

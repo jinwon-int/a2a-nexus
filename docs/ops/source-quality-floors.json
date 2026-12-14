@@ -43,9 +43,9 @@
       "checker": "scripts/check-source-quality-floors.mjs",
       "note": "File-length floor for #2619 (parent #2618). The file-count budgets in check-script-budget.mjs make a new module expensive while growth of an existing one was free, so core/broker.ts regrew from 2,138 to 6,540 lines after #1289. Raise a ceiling only with a justification in the PR; prefer moving code into a module.",
       "ceilings": {
-        "packages/broker/scripts/a2a-task-handler.mjs": 3434,
+        "packages/broker/scripts/a2a-task-handler.mjs": 3431,
         "packages/broker/scripts/broker-comprehensive-diagnostics.mjs": 3263,
-        "packages/broker/scripts/claude-a2a-patch-bridge.mjs": 2994,
+        "packages/broker/scripts/claude-a2a-patch-bridge.mjs": 2993,
         "packages/broker/scripts/worker-artifact-rollout-guard.mjs": 1609,
         "packages/broker/src/a2a/json-rpc.ts": 1574,
         "packages/broker/src/client/broker-client.ts": 1520,

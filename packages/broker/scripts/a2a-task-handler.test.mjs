@@ -4834,3 +4834,61 @@ test("#2518 dockerRunnerExecutionTelemetry prefers the runner fields, falls back
   const existing = { error: { code: "x", message: "m", details: { bridgeFailure: { code: "inner" } } } };
   assert.equal(__test.attachPatchLaneTelemetry(existing, PATCH_LANE_TELEMETRY, "docker_runner"), existing);
 });
+
+test("analysis bridge lists: the handler forwards the bridge's contractViolations and keeps object items as JSON text (#2617)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "a2a-analysis-contract-violations-"));
+  const bin = join(dir, "fake-bridge.mjs");
+  // A new bridge already turned findings[0] into JSON text and reported it.
+  // risks[0] is still an object, as a bin that passes model JSON through
+  // would send it; risks[1] is the "[object Object]" text an older Claude
+  // bridge build leaves (a worker not yet redeployed).
+  writeFileSync(bin, `#!/usr/bin/env node
+const response = {
+  status: "done",
+  summary: "object items reached the handler",
+  findings: ['{"id":"F1","claim":"c"}'],
+  contractViolations: ["findings[0]: object"],
+  risks: [{ risk: "lost evidence" }, "[object Object]"],
+  recommendations: ["continue"],
+  evidenceRefs: ["#2617"],
+  recoverySource: "state_db"
+};
+process.stdout.write(JSON.stringify({ text: JSON.stringify(response) }) + "\\n");
+`);
+  chmodSync(bin, 0o755);
+  try {
+    const result = handleTask({
+      id: "task-contract-violations",
+      intent: "analyze",
+      assignedWorkerId: "workerbeta",
+      message: "Analyze #2617",
+      payload: {
+        mode: "github-read-only-validation",
+        repo: "jinwon-int/a2a-nexus",
+        issue: "#2617",
+        sourceOnly: true,
+        readOnlyValidation: true,
+        noLive: true,
+        noGitHubWrites: true,
+      },
+    }, {
+      PATH: process.env.PATH,
+      A2A_EXECUTOR_MODE: "builtin",
+      A2A_OPENCLAW_ANALYSIS_ENABLED: "1",
+      A2A_OPENCLAW_ANALYSIS_BIN: bin,
+      A2A_OPENCLAW_ANALYSIS_TIMEOUT_SEC: "1",
+      A2A_NODE_ID: "workerbeta",
+    });
+
+    assert.equal(result.error, undefined);
+    const output = result.result.output;
+    assert.equal(output.analysisStatus, "done", "a contract violation does not change the status");
+    assert.deepEqual(output.findings, ['{"id":"F1","claim":"c"}']);
+    assert.deepEqual(output.risks, ['{"risk":"lost evidence"}', "[object Object]"]);
+    assert.deepEqual(output.recommendations, ["continue"]);
+    assert.deepEqual(output.evidenceRefs, ["#2617"]);
+    assert.deepEqual(output.contractViolations, ["findings[0]: object", "risks[0]: object", "risks[1]: object-text"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
