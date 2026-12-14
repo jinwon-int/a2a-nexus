@@ -1057,7 +1057,7 @@ for (const wiring of WIRINGS) {
       ]);
       assert.deepEqual(quiet(() => h.broker.restageLostLateMeterings()), { restaged: 0, checked: 0 }, "each task is checked once (settled)");
       // A settled id whose task left the task map is evicted when the next pass starts.
-      const settled = h.broker["lateMeteringSettled"] as Set<string>;
+      const settled = h.broker["budgetControl"]["lateMeteringSettled"] as Set<string>;
       assert.deepEqual([...settled].sort(), ["t-lost", "t-ok"]);
       (h.broker["tasks"] as Map<string, unknown>).delete("t-ok");
       quiet(() => h.broker.restageLostLateMeterings());
@@ -1970,8 +1970,8 @@ for (const wiring of WIRINGS) {
         (h.broker["pendingHot"] as PendingHotStateBuffer).clear();
         assert.equal(h.broker.retryDegradedPersistence(), "ok");
       }
-      const settled = h.broker["lateMeteringSettled"] as Set<string>;
-      const attempts = h.broker["lateMeteringAttempts"] as Map<string, number>;
+      const settled = h.broker["budgetControl"]["lateMeteringSettled"] as Set<string>;
+      const attempts = h.broker["budgetControl"]["lateMeteringAttempts"] as Map<string, number>;
       assert.equal(quiet(() => h.broker.restageLostLateMeterings()), undefined, "the save failed");
       assert.deepEqual([...settled], [], "nothing is settled by a failed save");
       assert.deepEqual([...attempts.entries()].sort(), [["t-abandon", 1], ["t-retry", 1]]);
@@ -2012,7 +2012,7 @@ for (const wiring of WIRINGS) {
       assert.equal(quiet(() => h.broker.restageLostLateMeterings()), undefined);
       h.sql("DROP TRIGGER meter_fail");
       assert.deepEqual(quiet(() => h.broker.restageLostLateMeterings()), { restaged: 1, checked: 1 });
-      assert.ok((h.broker["lateMeteringSettled"] as Set<string>).has("t-lost"));
+      assert.ok((h.broker["budgetControl"]["lateMeteringSettled"] as Set<string>).has("t-lost"));
       assert.deepEqual(
         h.query<{ input_tokens: number; cost_known: number }>("SELECT input_tokens, cost_known FROM broker_spend_events WHERE task_id = 't-lost'"),
         [{ input_tokens: 11, cost_known: 1 }],
@@ -2035,7 +2035,7 @@ for (const wiring of WIRINGS) {
       // The landed check: a pending record with an absent limit matches the stored null.
       const audit = h.broker.listAuditEvents({ action: "budget.updated" })[0]!;
       const stored = h.broker.getBudget("b-1")!;
-      const pending = h.broker["budgetPendingWrites"] as Map<string, Array<{ generation: number; auditEventId: string; record: BudgetRecord }>>;
+      const pending = h.broker["budgetControl"]["budgetPendingWrites"] as Map<string, Array<{ generation: number; auditEventId: string; record: BudgetRecord }>>;
       pending.set("b-1", [{ generation: 99, auditEventId: audit.id, record: { ...stored, limitTokens: undefined as unknown as null } }]);
       h.broker.reloadBudgetFromStore("b-1", 99);
       assert.equal(h.broker.listAuditEvents({ action: "budget.updated" }).length, 1, "the write landed: its audit event stays");
@@ -2157,7 +2157,7 @@ for (const wiring of WIRINGS) {
         assert.deepEqual(quiet(() => h.broker.applyGoalBudgetLimits())?.limited, ["goal-1"]);
         h.sql("DELETE FROM broker_budgets WHERE id = 'b-goal'");
         h.broker.reloadBudgetFromStore("b-goal");
-        const failing = mock.method(h.broker as unknown as { transitionGoalForBudget(): void }, "transitionGoalForBudget", () => {
+        const failing = mock.method(h.broker["budgetControl"] as unknown as { transitionGoalForBudget(): void }, "transitionGoalForBudget", () => {
           throw new Error("transient persist failure");
         });
         let first: { resumed: string[] } | undefined;
@@ -2544,9 +2544,9 @@ test("5e (worker-thread): a restaged task is settled on its queued write's ack; 
     quiet(() => broker.completeTask("t-lost", "worker-a", { summary: "late", output: TELEMETRY }));
     console.error = () => {};
     await assert.rejects(() => proxy.awaitDurablePersistenceAck(), /metering write failed/);
-    const settled = broker["lateMeteringSettled"] as Set<string>;
-    const inFlight = broker["lateMeteringInFlight"] as Set<string>;
-    const attempts = broker["lateMeteringAttempts"] as Map<string, number>;
+    const settled = broker["budgetControl"]["lateMeteringSettled"] as Set<string>;
+    const inFlight = broker["budgetControl"]["lateMeteringInFlight"] as Set<string>;
+    const attempts = broker["budgetControl"]["lateMeteringAttempts"] as Map<string, number>;
     assert.deepEqual(quiet(() => broker.restageLostLateMeterings()), { restaged: 1, checked: 1 });
     assert.ok(inFlight.has("t-lost"), "waiting for the queued write");
     assert.equal(settled.has("t-lost"), false);
