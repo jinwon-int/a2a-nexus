@@ -104,6 +104,14 @@ export function parseHotEntityPayloadResult<T>(row: unknown, schema: z.ZodType<T
   return { success: true, data: parsed.data };
 }
 
+export function parseHotEntityPayloadSafe<T>(row: unknown, schema: z.ZodType<T>, tableName: string): T[] {
+  const parsed = parseHotEntityPayloadResult(row, schema, tableName);
+  if (!parsed.success) {
+    return [];
+  }
+  return [parsed.data];
+}
+
 function sanitizeDiagnosticValue(value: unknown): string {
   const raw = typeof value === "string" ? value : String(value ?? "unknown");
   return raw.replace(/[\r\n\t]+/g, " ").slice(0, 240);
