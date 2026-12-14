@@ -53,6 +53,7 @@ export const CHECKS = [
   'check-spec-listtasks-artifacts.mjs',
   'check-trace-propagation.mjs',
   'check-three-component-e2e.mjs',
+  'check-worker-contract-blackbox.mjs',
 ];
 
 // Checks that import compiled package dist. When any of them is selected the
@@ -62,6 +63,7 @@ export const CHECKS = [
 const DIST_DEPENDENT_CHECKS = new Set([
   'check-trace-propagation.mjs',
   'check-three-component-e2e.mjs',
+  'check-worker-contract-blackbox.mjs',
 ]);
 
 // Bounded check fan-out. Launching all ~26 checks at once oversubscribes the

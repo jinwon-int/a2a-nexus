@@ -182,6 +182,29 @@ for (const entry of fixture.gateMapping) {
     'fixture: gateMapping entry note required');
 }
 
+// Gate type vs evidence (#2629). A category's gateType says whether the frozen
+// contract is part of the public compatibility surface; its check command says
+// what is actually proven today. A tck-gate category whose command is only a
+// fixture-validator must say so ("fixture-only") instead of reading as a runtime
+// claim, and a category that claims runtime evidence must point at a tck-gate.
+const mappingKind = new Map(fixture.gateMapping.map((entry) => [entry.checkCommand, entry.kind]));
+for (const category of fixture.tckCategories) {
+  if (category.evidence !== undefined) {
+    assert(['runtime', 'fixture-only'].includes(category.evidence),
+      `fixture: category ${category.id} evidence must be runtime or fixture-only (got ${category.evidence})`);
+  }
+  const commandKind = mappingKind.get(category.checkCommand);
+  if (category.gateType === 'tck-gate' && commandKind === 'fixture-validator') {
+    assert(category.evidence === 'fixture-only',
+      `fixture: tck-gate category ${category.id} is backed only by fixture-validator ${category.checkCommand}; set evidence "fixture-only" or point it at a runtime check`);
+  }
+  if (category.evidence === 'runtime') {
+    assert(commandKind === 'tck-gate',
+      `fixture: category ${category.id} claims runtime evidence but ${category.checkCommand} is not a tck-gate in gateMapping`);
+  }
+}
+assert(/fixture-only/.test(spec), 'spec: must label tck-gate categories whose current check is fixture-only');
+
 // Safety envelope
 const safety = fixture.safety || {};
 for (const key of [

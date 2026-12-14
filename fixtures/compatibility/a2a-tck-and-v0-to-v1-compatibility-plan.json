@@ -21,8 +21,10 @@
         "fixtures/contract/task-lifecycle.json"
       ],
       "gateType": "tck-gate",
-      "checkCommand": "node test/conformance/check-contract-fixtures.mjs",
-      "v0FrozenAt": "2026-05-09"
+      "checkCommand": "node test/conformance/check-worker-contract-blackbox.mjs",
+      "v0FrozenAt": "2026-05-09",
+      "fixtureCheckCommand": "node test/conformance/check-contract-fixtures.mjs",
+      "evidence": "runtime"
     },
     {
       "id": "worker-registration",
@@ -34,8 +36,10 @@
         "fixtures/contract/worker-registration-capabilities.json"
       ],
       "gateType": "tck-gate",
-      "checkCommand": "node test/conformance/check-contract-fixtures.mjs",
-      "v0FrozenAt": "2026-05-09"
+      "checkCommand": "node test/conformance/check-worker-contract-blackbox.mjs",
+      "v0FrozenAt": "2026-05-09",
+      "fixtureCheckCommand": "node test/conformance/check-contract-fixtures.mjs",
+      "evidence": "runtime"
     },
     {
       "id": "cancellation-idempotency",
@@ -47,8 +51,10 @@
         "fixtures/contract/cancellation-idempotency.json"
       ],
       "gateType": "tck-gate",
-      "checkCommand": "node test/conformance/check-contract-fixtures.mjs",
-      "v0FrozenAt": "2026-05-09"
+      "checkCommand": "node test/conformance/check-worker-contract-blackbox.mjs",
+      "v0FrozenAt": "2026-05-09",
+      "fixtureCheckCommand": "node test/conformance/check-contract-fixtures.mjs",
+      "evidence": "runtime"
     },
     {
       "id": "terminal-evidence",
@@ -76,7 +82,8 @@
       ],
       "gateType": "tck-gate",
       "checkCommand": "node test/conformance/check-contract-fixtures.mjs",
-      "v0FrozenAt": "2026-05-09"
+      "v0FrozenAt": "2026-05-09",
+      "evidence": "fixture-only"
     },
     {
       "id": "embedded-execution-stability",
@@ -89,7 +96,8 @@
       ],
       "gateType": "tck-gate",
       "checkCommand": "node test/conformance/check-contract-fixtures.mjs",
-      "v0FrozenAt": "2026-05-09"
+      "v0FrozenAt": "2026-05-09",
+      "evidence": "fixture-only"
     },
     {
       "id": "adapter-receipt-capability",
@@ -102,7 +110,8 @@
       ],
       "gateType": "tck-gate",
       "checkCommand": "node test/conformance/check-contract-fixtures.mjs",
-      "v0FrozenAt": "2026-05-09"
+      "v0FrozenAt": "2026-05-09",
+      "evidence": "fixture-only"
     },
     {
       "id": "harness-neutral-analysis-adapter",
@@ -128,7 +137,8 @@
       ],
       "gateType": "tck-gate",
       "checkCommand": "node test/conformance/check-contract-fixtures.mjs",
-      "v0FrozenAt": "2026-05-09"
+      "v0FrozenAt": "2026-05-09",
+      "evidence": "fixture-only"
     },
     {
       "id": "github-evidence-projection",
@@ -216,6 +226,11 @@
       "kind": "fixture-validator",
       "checkCommand": "node test/conformance/check-contract-fixtures.mjs",
       "note": "Validates fixture JSON shape, schema, and forbidden-content rules. Internal integrity check; not a public v0 compatibility claim."
+    },
+    {
+      "kind": "tck-gate",
+      "checkCommand": "node test/conformance/check-worker-contract-blackbox.mjs",
+      "note": "Black-box worker lifecycle over HTTP only (#2629): register, create, claim, heartbeat, complete, idempotent re-create, cancel, blocked-is-non-terminal, stale-lease requeue. Boots the built TS broker as a separate loopback process, or targets an external system under test on loopback via A2A_CONTRACT_SUT_URL. Runtime evidence for task-lifecycle, worker-registration and cancellation-idempotency."
     },
     {
       "kind": "tck-gate",

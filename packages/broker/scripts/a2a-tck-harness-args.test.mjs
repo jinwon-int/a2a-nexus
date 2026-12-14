@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { buildRunTckArgs, parseHarnessArgs } from "./a2a-tck-harness-args.mjs";
+import { buildRunTckArgs, normalizeSutUrl, parseHarnessArgs } from "./a2a-tck-harness-args.mjs";
 
 test("parseHarnessArgs captures pytest passthrough after -- for promoted gates", () => {
   const parsed = parseHarnessArgs([
@@ -27,6 +27,20 @@ test("parseHarnessArgs keeps official-runner verbosity separate from pytest pass
 
   assert.equal(parsed.verbose, true);
   assert.deepEqual(parsed.pytestArgs, []);
+});
+
+test("parseHarnessArgs defaults to the in-process broker and accepts a loopback --sut-url (#2629)", () => {
+  assert.equal(parseHarnessArgs(["--self-check"]).sutUrl, undefined);
+  assert.equal(parseHarnessArgs(["--self-check", "--sut-url", "http://127.0.0.1:18787"]).sutUrl, "http://127.0.0.1:18787");
+  assert.equal(parseHarnessArgs(["--sut-url", "http://localhost:8080/", "--", "-q"]).sutUrl, "http://localhost:8080");
+  assert.deepEqual(parseHarnessArgs(["--sut-url", "http://127.0.0.1:1", "--", "-q"]).pytestArgs, ["-q"]);
+});
+
+test("normalizeSutUrl rejects non-loopback, non-http, and path-bearing URLs (#2629)", () => {
+  assert.equal(normalizeSutUrl("http://[::1]:9000"), "http://[::1]:9000");
+  for (const bad of [undefined, "", "not a url", "ftp://127.0.0.1:21", "http://10.0.0.5:8787", "https://broker.example", "http://127.0.0.1:8787/a2a", "http://127.0.0.1:8787/?x=1"]) {
+    assert.throws(() => normalizeSutUrl(bad), /--sut-url/, String(bad));
+  }
 });
 
 test("buildRunTckArgs inserts -- before pytest passthrough", () => {

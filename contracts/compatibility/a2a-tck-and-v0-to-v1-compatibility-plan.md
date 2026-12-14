@@ -49,20 +49,34 @@ Explicitly out of scope (later slices):
 Each category is a frozen v0 contract plus its existing executable check. The TCK gate is the
 classification that consumers (broker, plugin, runner, future external harnesses) must satisfy.
 
-| ID | Title | Frozen contracts (path) | Gate type | Existing check command |
-| --- | --- | --- | --- | --- |
-| `task-lifecycle` | Task lifecycle states and transitions | `contracts/a2a/task-lifecycle.md`, `fixtures/contract/task-lifecycle.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs` |
-| `worker-registration` | Worker registration fields and capability labels | `contracts/a2a/worker-registration.md`, `fixtures/contract/worker-registration-capabilities.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs` |
-| `cancellation-idempotency` | Cancellation + idempotency scenarios | `contracts/a2a/cancellation-idempotency.md`, `fixtures/contract/cancellation-idempotency.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs` |
-| `terminal-evidence` | Result types + receipt levels + accepted-send non-ACK | `contracts/a2a/terminal-semantics.md`, `contracts/compatibility/terminal-evidence-ack-boundary.md`, `fixtures/contract/terminal-evidence.json`, `fixtures/terminal-evidence/accepted-send-non-ack.json` | tck-gate | `node test/conformance/check-terminal-evidence-ack-boundary.mjs` |
-| `worker-capability-profile` | R31 worker capability profile schema | `contracts/a2a/worker-capability-profile.md`, `fixtures/contract/worker-capability-profile.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs` |
-| `embedded-execution-stability` | Embedded OpenClaw execution stability policy | `contracts/a2a/embedded-execution-stability-policy.md`, `fixtures/contract/embedded-execution-stability-policy.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs` |
-| `adapter-receipt-capability` | Adapter receipt capability levels C1–C6 | `contracts/a2a/adapter-receipt-capability.md`, `fixtures/contract/adapter-receipt-capability.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs` |
-| `harness-neutral-analysis-adapter` | Harness-neutral analysis evidence classes | `contracts/a2a/harness-neutral-analysis-adapter.md`, `fixtures/contract/harness-neutral-analysis-adapter.json` | fixture-validator | `node test/conformance/check-contract-fixtures.mjs` |
-| `cross-broker-handoff` | Cross-broker handoff protocol | `contracts/a2a/broker-handoff-protocol.md`, `fixtures/contract/broker-beta-cross-broker-handoff.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs` |
-| `github-evidence-projection` | GitHub comment evidence ledger extension | `contracts/a2a/github-evidence-projection.md`, `fixtures/contract/github-evidence-projection.json` | fixture-validator | `node test/conformance/check-github-evidence-projection.mjs` |
-| `public-compatibility-policy` | Public compatibility policy invariants | `fixtures/contract/public-compatibility-policy.json` | fixture-validator | `node test/conformance/check-contract-fixtures.mjs` |
-| `external-harness-no-live` | External harness no-live conformance | `fixtures/external-harness/no-live-conformance.json`, `docs/external-harness-quickstart.md` | tck-gate | `npm run check:external-harness-conformance` |
+**Gate type and evidence are separate (#2629).** *Gate type* says whether the frozen contract is
+part of the public compatibility surface. *Evidence* says what the listed command proves today:
+
+- `runtime` — the command drives a running broker over HTTP and checks behavior.
+- `fixture-only` — the category is a `tck-gate`, but its only current command is a
+  fixture-validator (see the classification table below). It proves the contract fixture is
+  well-formed, **not** that an implementation behaves accordingly. It is not a runtime claim
+  until a runtime check backs it.
+- `per check kind` — the command is itself classified in the table below.
+
+`node test/conformance/check-a2a-tck-plan.mjs` enforces this: a `tck-gate` category whose command
+is a fixture-validator must be labelled `fixture-only`, and a `runtime` category must point at a
+`tck-gate` command.
+
+| ID | Title | Frozen contracts (path) | Gate type | Existing check command | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| `task-lifecycle` | Task lifecycle states and transitions | `contracts/a2a/task-lifecycle.md`, `fixtures/contract/task-lifecycle.json` | tck-gate | `node test/conformance/check-worker-contract-blackbox.mjs` (fixtures: `node test/conformance/check-contract-fixtures.mjs`) | runtime |
+| `worker-registration` | Worker registration fields and capability labels | `contracts/a2a/worker-registration.md`, `fixtures/contract/worker-registration-capabilities.json` | tck-gate | `node test/conformance/check-worker-contract-blackbox.mjs` (fixtures: `node test/conformance/check-contract-fixtures.mjs`) | runtime |
+| `cancellation-idempotency` | Cancellation + idempotency scenarios | `contracts/a2a/cancellation-idempotency.md`, `fixtures/contract/cancellation-idempotency.json` | tck-gate | `node test/conformance/check-worker-contract-blackbox.mjs` (fixtures: `node test/conformance/check-contract-fixtures.mjs`) | runtime |
+| `terminal-evidence` | Result types + receipt levels + accepted-send non-ACK | `contracts/a2a/terminal-semantics.md`, `contracts/compatibility/terminal-evidence-ack-boundary.md`, `fixtures/contract/terminal-evidence.json`, `fixtures/terminal-evidence/accepted-send-non-ack.json` | tck-gate | `node test/conformance/check-terminal-evidence-ack-boundary.mjs`  | per check kind |
+| `worker-capability-profile` | R31 worker capability profile schema | `contracts/a2a/worker-capability-profile.md`, `fixtures/contract/worker-capability-profile.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs`  | fixture-only |
+| `embedded-execution-stability` | Embedded OpenClaw execution stability policy | `contracts/a2a/embedded-execution-stability-policy.md`, `fixtures/contract/embedded-execution-stability-policy.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs`  | fixture-only |
+| `adapter-receipt-capability` | Adapter receipt capability levels C1–C6 | `contracts/a2a/adapter-receipt-capability.md`, `fixtures/contract/adapter-receipt-capability.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs`  | fixture-only |
+| `harness-neutral-analysis-adapter` | Harness-neutral analysis evidence classes | `contracts/a2a/harness-neutral-analysis-adapter.md`, `fixtures/contract/harness-neutral-analysis-adapter.json` | fixture-validator | `node test/conformance/check-contract-fixtures.mjs`  | per check kind |
+| `cross-broker-handoff` | Cross-broker handoff protocol | `contracts/a2a/broker-handoff-protocol.md`, `fixtures/contract/broker-beta-cross-broker-handoff.json` | tck-gate | `node test/conformance/check-contract-fixtures.mjs`  | fixture-only |
+| `github-evidence-projection` | GitHub comment evidence ledger extension | `contracts/a2a/github-evidence-projection.md`, `fixtures/contract/github-evidence-projection.json` | fixture-validator | `node test/conformance/check-github-evidence-projection.mjs`  | per check kind |
+| `public-compatibility-policy` | Public compatibility policy invariants | `fixtures/contract/public-compatibility-policy.json` | fixture-validator | `node test/conformance/check-contract-fixtures.mjs`  | per check kind |
+| `external-harness-no-live` | External harness no-live conformance | `fixtures/external-harness/no-live-conformance.json`, `docs/external-harness-quickstart.md` | tck-gate | `npm run check:external-harness-conformance`  | per check kind |
 
 The category list, gate types, and check commands are mirrored in the machine-readable fixture
 [`fixtures/compatibility/a2a-tck-and-v0-to-v1-compatibility-plan.json`](../../fixtures/compatibility/a2a-tck-and-v0-to-v1-compatibility-plan.json).
@@ -150,7 +164,8 @@ Current classification:
 
 | Check command | Kind | Why |
 | --- | --- | --- |
-| `node test/conformance/check-contract-fixtures.mjs` | fixture-validator | Validates fixture JSON shape, schema, and forbidden-content rules. Not a runtime claim. |
+| `node test/conformance/check-contract-fixtures.mjs` | fixture-validator | Validates fixture JSON shape, schema, and forbidden-content rules. Not a runtime claim. Categories whose only command is this one are labelled `fixture-only` above. |
+| `node test/conformance/check-worker-contract-blackbox.mjs` | tck-gate | Runtime evidence for `task-lifecycle`, `worker-registration` and `cancellation-idempotency`: drives the worker lifecycle over HTTP only (no broker import) against the built TS broker started as a separate loopback process, or against an external system under test on loopback via `A2A_CONTRACT_SUT_URL`. |
 | `node test/conformance/check-terminal-evidence-ack-boundary.mjs` | tck-gate | Locks the accepted-send non-ACK boundary. Any v0 claim must keep this green. |
 | `node test/conformance/check-github-evidence-projection.mjs` | fixture-validator | Validates the GitHub comment evidence projection fixture. |
 | `node test/conformance/check-a2a-tck-plan.mjs` | tck-gate | Validates the TCK plan spec, fixture, gate mapping, and external-harness reference. |

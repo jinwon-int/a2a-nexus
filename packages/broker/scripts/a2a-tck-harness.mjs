@@ -18,6 +18,16 @@
  *     Boot the broker, verify the agent card + JSON-RPC surface respond,
  *     and exit. No Python required; safe anywhere.
  *
+ *   node scripts/a2a-tck-harness.mjs --self-check --sut-url http://127.0.0.1:18787
+ *     Same probes (and, without --self-check, the same TCK run) against an
+ *     already-running system under test on loopback, instead of booting the
+ *     in-repo broker in this process (#2629). Any implementation that serves
+ *     the A2A surface on that origin can be measured this way. The TCK sends
+ *     no broker credentials, so the SUT must run with the same conformance
+ *     settings the in-process mode uses: no edge secret, requester identity
+ *     not enforced, default agent mode on (for the TS broker:
+ *     ENFORCE_REQUESTER_IDENTITY=0 A2A_DEFAULT_AGENT_MODE=1, no EDGE_SECRET).
+ *
  *   A2A_TCK_DIR=/path/to/a2a-tck node scripts/a2a-tck-harness.mjs [--level must] [--transport jsonrpc]
  *     Boot the broker and invoke the TCK from a local clone:
  *       git clone https://github.com/jinwon-int/a2a-tck
@@ -35,11 +45,7 @@ import { join } from "node:path";
 import { buildRunTckArgs, parseHarnessArgs } from "./a2a-tck-harness-args.mjs";
 
 const parsedArgs = parseHarnessArgs(process.argv.slice(2));
-const { selfCheck, verbose, level, transport, pytestArgs } = parsedArgs;
-
-const { createBrokerServer } = await import("../dist/server.js");
-const { mkdtempSync } = await import("node:fs");
-const { tmpdir } = await import("node:os");
+const { selfCheck, verbose, level, transport, pytestArgs, sutUrl } = parsedArgs;
 
 async function reserveLoopbackPort() {
   const probe = createNetServer();
@@ -54,37 +60,53 @@ async function reserveLoopbackPort() {
   return port;
 }
 
-// Ephemeral state file so the run never touches real broker state.
-const stateDir = mkdtempSync(join(tmpdir(), "a2a-tck-state-"));
-const port = await reserveLoopbackPort();
-const baseUrl = `http://127.0.0.1:${port}`;
-const runtime = createBrokerServer({
-  host: "127.0.0.1",
-  port,
-  stateFile: join(stateDir, "state.json"),
-  publicBaseUrl: baseUrl,
-  // TCK clients do not send broker requester-identity headers.
-  enforceRequesterIdentity: false,
-  staleReaperEnabled: false,
-  // Single-agent conformance mode: a worker-less SendMessage must produce a
-  // task the embedded default agent drives to terminal.
-  defaultAgentMode: true,
-  // The TCK drives many requests in a tight loop from one client. Rate
-  // limiting is deployment policy, not a protocol-conformance concern, so
-  // raise the caps far above the suite's burst to avoid false failures.
-  rateLimitMaxRequests: 100000,
-  rateLimitWindowSec: 1,
-  workerRateLimitMaxRequests: 100000,
-  workerRateLimitWindowSec: 1,
-});
-runtime.server.listen(port, "127.0.0.1");
-await once(runtime.server, "listening");
-console.log(`[tck-harness] broker listening at ${baseUrl} (loopback, ephemeral)`);
+// In-process TS broker unless --sut-url names an external system under test
+// (#2629): then nothing from ../dist is imported and nothing is booted here.
+async function startInProcessBroker() {
+  const { createBrokerServer } = await import("../dist/server.js");
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  // Ephemeral state file so the run never touches real broker state.
+  const stateDir = mkdtempSync(join(tmpdir(), "a2a-tck-state-"));
+  const port = await reserveLoopbackPort();
+  const url = `http://127.0.0.1:${port}`;
+  const runtime = createBrokerServer({
+    host: "127.0.0.1",
+    port,
+    stateFile: join(stateDir, "state.json"),
+    publicBaseUrl: url,
+    // TCK clients do not send broker requester-identity headers.
+    enforceRequesterIdentity: false,
+    staleReaperEnabled: false,
+    // Single-agent conformance mode: a worker-less SendMessage must produce a
+    // task the embedded default agent drives to terminal.
+    defaultAgentMode: true,
+    // The TCK drives many requests in a tight loop from one client. Rate
+    // limiting is deployment policy, not a protocol-conformance concern, so
+    // raise the caps far above the suite's burst to avoid false failures.
+    rateLimitMaxRequests: 100000,
+    rateLimitWindowSec: 1,
+    workerRateLimitMaxRequests: 100000,
+    workerRateLimitWindowSec: 1,
+  });
+  runtime.server.listen(port, "127.0.0.1");
+  await once(runtime.server, "listening");
+  console.log(`[tck-harness] broker listening at ${url} (loopback, ephemeral)`);
+  return { url, runtime };
+}
+
+const inProcess = sutUrl ? undefined : await startInProcessBroker();
+const baseUrl = sutUrl ?? inProcess.url;
+if (sutUrl) {
+  console.log(`[tck-harness] external system under test at ${baseUrl} (not booted by the harness)`);
+}
 
 async function shutdown(code) {
-  runtime.stopStaleReaper?.();
-  runtime.server.close();
-  runtime.server.closeAllConnections?.();
+  if (inProcess) {
+    inProcess.runtime.stopStaleReaper?.();
+    inProcess.runtime.server.close();
+    inProcess.runtime.server.closeAllConnections?.();
+  }
   process.exit(code);
 }
 
