@@ -3,15 +3,7 @@ import { TaskEventDispatcher } from "./transport/task-event-dispatcher.js";
 import { BrokerListenerRegistry } from "./transport/broker-listener-registry.js";
 import { WorkerIdentityChurnTracker } from "./claim/worker-identity-churn-tracker.js";
 import { SnapshotExtensionRegistry } from "./store/snapshot-extension-registry.js";
-import {
-  recordBrokerTerminalAttempt,
-  type TaskAttemptStoreSurface,
-} from "../task-attempt/producer.js";
-import {
-  buildTaskAttemptHistoryPreflight,
-  validateTaskAttemptHistoryQuery,
-  type TaskAttemptHistoryPreflightResponseV1,
-} from "../task-attempt/views.js";
+import { BrokerTaskAttemptRecorder } from "../task-attempt/broker-recorder.js";
 import { HeartbeatPersistThrottle } from "./claim/heartbeat-persist-throttle.js";
 import {
   DurableWriteHealth,
@@ -210,30 +202,8 @@ import {
 import { ConferenceRoomManager } from "./transport/conference-room.js";
 import { WavePlanStore, type StalledWavePlan } from "./dispatch/wave-plan-store.js";
 import type { WavePlan, WaveStageEvidence } from "./dispatch/wave-plan.js";
-import { classifyWavePlanIntake } from "../wave-plan-dag-v2/dispatch-boundary.js";
-import {
-  admitWavePlanDagManifestV2,
-} from "../wave-plan-dag-v2/manifest.js";
-import { runWavePlanDagDryRunV2 } from "../wave-plan-dag-v2/dry-run.js";
-import { type WavePlanDagV2RejectionReason } from "../wave-plan-dag-v2/errors.js";
-import {
-  createWavePlanDagV2RecordStore,
-  wavePlanDagV2ManifestAdmissionEntry,
-  wavePlanDagV2ReceiptPayloadEntry,
-  wavePlanDagV2RehearsalOutcomeEntry,
-  type WavePlanDagV2RecordStore,
-  type WavePlanDagV2StoredEntry,
-  type WavePlanDagV2StoreAppendOk,
-  type WavePlanDagV2StoreRejectionReason,
-} from "../wave-plan-dag-v2/record-store.js";
-import {
-  planWavePlanDagV2StageBinding,
-  wavePlanDagStageFrontierProjectionV1,
-  type WavePlanDagStageFrontierProjectionV1,
-  type WavePlanDagStageFrontierPublicV1,
-  type WavePlanDagV2ReceiptEvidenceV1,
-  type WavePlanDagV2StageBindingWriteResult,
-} from "../wave-plan-dag-v2/stage-task-binding.js";
+import { WavePlanDagV2Recorder } from "../wave-plan-dag-v2/recorder.js";
+import type { WavePlanDagV2ReceiptEvidenceV1 } from "../wave-plan-dag-v2/stage-task-binding.js";
 import { summarizeWaveStageEvidence, type WaveLaneEvidence } from "./evidence-retrieval/wave-evidence.js";
 import {
   ReviewLineageStore,
@@ -591,16 +561,6 @@ const DEFAULT_CHECKPOINT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
 
 
-/**
- * Admission on an isolated snapshot: the caller's object cannot be mutated by
- * validation, and a later mutation of the caller's payload cannot retroactively
- * change what this method stored. Mirrors the boundary classifier's isolation.
- */
-function admitIsolated(payload: unknown) {
-  return admitWavePlanDagManifestV2(
-    payload === null || typeof payload !== "object" ? payload : structuredClone(payload),
-  );
-}
 
 export class InMemoryA2ABroker {
   private readonly exchanges = new Map<string, A2AExchangeState>();
@@ -672,13 +632,10 @@ export class InMemoryA2ABroker {
   private readonly teamId?: string;
   private readonly taskReadinessMode: TaskReadinessMode;
   private readonly reviewLineageMode: ReviewLineageRolloutMode;
-  private readonly wavePlanDagV2Mode: "off" | "record";
-  /** Present in record mode once first used; absent store surfaces nothing. */
-  private wavePlanDagV2Store?: WavePlanDagV2RecordStore;
-  private wavePlanDagV2Counts = { appends: 0, duplicates: 0, rejected: 0, skipped: 0 };
-  private wavePlanDagV2LastSkipReason?: string;
-  // #1799 slice 1: optional injected attempt-record store; absent ⇒ off.
-  private readonly taskAttemptRecordStore?: TaskAttemptStoreSurface;
+  /** WavePlanDagV2 recording, binding and frontier surfaces (#1800; moved out by #2620). */
+  private readonly wavePlanDagV2: WavePlanDagV2Recorder;
+  // #1799 attempt records: emission and advisory reads (moved out by #2620).
+  private readonly taskAttempts: BrokerTaskAttemptRecorder;
   // #1504 §4 Slice V: optional V1 task-create idempotency authority; absent
   // (flag off) ⇒ the legacy same-id replay check is the whole story.
   private readonly taskCreateIdempotencyAuthority?: (input: {
@@ -692,16 +649,6 @@ export class InMemoryA2ABroker {
     readonly status: string;
     readonly completedAt: string;
   }) => { readonly sequence: string };
-  private taskAttemptRecordCounts = { emitted: 0, replayed: 0, conflicted: 0, skipped: 0 };
-  private taskAttemptRecordLastSkipReason?: string;
-  private taskAttemptReadCounts = {
-    served: 0,
-    rejectedQueries: 0,
-    readErrors: 0,
-    unusableRecords: 0,
-    truncatedEntries: 0,
-  };
-  private taskAttemptReadLastRejectReason?: string;
   private readonly policyDocument?: BrokerPolicyDocument;
   private readonly injectedKnowledge?: InjectedKnowledgeSnapshot;
   private readonly finalizerVerdictEnforcement: FinalizerVerdictEnforcement;
@@ -868,7 +815,7 @@ export class InMemoryA2ABroker {
       .map((id) => normalizeOwnershipString(id))
       .filter((id): id is string => Boolean(id));
     this.teamId = normalizeOwnershipString(options.teamId);
-    this.taskAttemptRecordStore = options.taskAttemptRecordStore;
+    this.taskAttempts = new BrokerTaskAttemptRecorder(options.taskAttemptRecordStore, this.brokerId);
     this.taskCreateIdempotencyAuthority = options.taskCreateIdempotencyAuthority;
     this.taskTerminalGraphSourceAuthority = options.taskTerminalGraphSourceAuthority;
     this.taskReadinessMode = normalizeTaskReadinessMode(options.taskReadinessMode);
@@ -878,16 +825,12 @@ export class InMemoryA2ABroker {
         `invalid reviewLineageMode '${String(this.reviewLineageMode)}' (expected off | record)`,
       );
     }
-    this.wavePlanDagV2Mode = options.wavePlanDagV2Mode ?? "off";
-    if (this.wavePlanDagV2Mode !== "off" && this.wavePlanDagV2Mode !== "record") {
-      throw new Error(
-        `invalid wavePlanDagV2Mode '${String(this.wavePlanDagV2Mode)}' (expected off | record)`,
-      );
-    }
-    this.wavePlanDagV2Store = options.wavePlanDagV2RecordStore;
-    if (this.wavePlanDagV2Mode === "off" && options.wavePlanDagV2RecordStore !== undefined) {
-      throw new Error("wavePlanDagV2RecordStore requires wavePlanDagV2Mode 'record'");
-    }
+    // Validates the mode and store exactly as before, at the same point (#2620).
+    this.wavePlanDagV2 = new WavePlanDagV2Recorder(options, {
+      taskStatusOf: (taskId) => this.getTask(taskId)?.status ?? null,
+      tasks: () => this.tasks.values(),
+      hasTask: (taskId) => this.tasks.has(taskId),
+    });
     this.policyDocument = options.policyDocument;
     this.injectedKnowledge = options.injectedKnowledge;
     this.finalizerVerdictEnforcement = options.finalizerVerdictEnforcement ?? "off";
@@ -3052,370 +2995,45 @@ export class InMemoryA2ABroker {
     return goalId;
   }
 
-  // --- WavePlanDagV2 rehearsal-evidence recording (#1800 slice 5) ------------
-  // Mode-gated (off default), opt-in store, and ONE write entry point. Nothing
-  // in the broker calls these methods automatically: recording happens only
-  // when an operator/hub explicitly invokes them, mirroring v1's privileged
-  // advance posture (spec §1 — recording is never authority). The boundary
-  // classifier (#1994) runs before anything is stored, so a V2-shaped payload
-  // that fails admission never reaches the store, and non-V2 payloads are
-  // passed through untouched with a counted skip.
+  // --- WavePlanDagV2 (#1800 slice 5, B-2, §11.1.3) ---------------------------
+  // Recording, stage-to-task binding, receipt-payload retention and the §6
+  // frontier projections live in wave-plan-dag-v2/recorder.ts (#2620). These
+  // delegators keep the public API and every call site unchanged.
 
-  /**
-   * Classify one intake through the version boundary; when it yields V2
-   * evidence (admission ± rehearsal), append it to the record store.
-   * Returns `undefined` untouched for off-mode/store-absent/v1-routed
-   * payloads so callers can distinguish "nothing configured" from results.
-   */
-  recordWavePlanDagV2Intake(payload: unknown, request?: unknown): WavePlanDagV2StoredEntry[] | undefined {
-    if (this.wavePlanDagV2Mode === "off") return undefined;
-    const store = (this.wavePlanDagV2Store ??= createWavePlanDagV2RecordStore());
-
-    // Boundary first: non-V2 payloads pass through untouched with a counted
-    // skip — the classifier guarantees it read nothing but `kind`.
-    const classified = classifyWavePlanIntake(payload);
-    if (classified.routesTo === "v1_wave_plan_spec") {
-      this.wavePlanDagV2Counts.skipped += 1;
-      this.wavePlanDagV2LastSkipReason = "routed_to_v1_wave_plan_spec";
-      return undefined;
-    }
-
-    // Admissions are derived ONLY from the canonical builder over an isolated
-    // snapshot so stored digests can never be caller-fabricated, then the
-    // optional request is rehearsed for its receipt. A payload that fails
-    // admission is recorded as an operator-counter skip, NOT as a store row:
-    // the store's flow-ordering contract (slice 4) requires every rehearsal
-    // record to reference an admitted manifest, and a rejected proposal has
-    // no admitted digest to reference — keying one synthetically would risk
-    // colliding with a later legitimate admission. The §5 reason and message
-    // land in wavePlanDagV2RecordDiagnostics() instead.
-    const admission = admitIsolated(payload);
-    if (!admission.ok) {
-      this.rejectWavePlanDagV2(`manifest_rejected:${admission.reason}`);
-      return undefined;
-    }
-    const entries: WavePlanDagV2StoredEntry[] = [
-      wavePlanDagV2ManifestAdmissionEntry(admission),
-    ];
-    if (request !== undefined) {
-      const run = runWavePlanDagDryRunV2(admission, structuredClone(request));
-      entries.push(wavePlanDagV2RehearsalOutcomeEntry(run, admission.manifest.manifestDigest));
-    }
-
-    const result = store.append(entries);
-    if (!result.ok) {
-      this.rejectWavePlanDagV2(`${result.reason}:${result.message}`);
-      return undefined;
-    }
-    this.commitWavePlanDagV2(result);
-    return entries;
+  recordWavePlanDagV2Intake(payload: unknown, request?: unknown) {
+    return this.wavePlanDagV2.recordWavePlanDagV2Intake(payload, request);
   }
 
-  /** Count one V2 rejection in the operator diagnostics and record its reason. */
-  private rejectWavePlanDagV2(reason: string): void {
-    this.wavePlanDagV2Counts.rejected += 1;
-    this.wavePlanDagV2LastSkipReason = reason;
+  wavePlanDagV2RecordDiagnostics() {
+    return this.wavePlanDagV2.wavePlanDagV2RecordDiagnostics();
   }
 
-  /** Count one successful V2 ledger append (new rows + collapsed duplicates). */
-  private commitWavePlanDagV2(result: WavePlanDagV2StoreAppendOk): void {
-    this.wavePlanDagV2Counts.appends += result.committed;
-    this.wavePlanDagV2Counts.duplicates += result.skippedDuplicates;
+  listWavePlanDagV2Admissions() {
+    return this.wavePlanDagV2.listWavePlanDagV2Admissions();
   }
 
-  wavePlanDagV2RecordDiagnostics(): {
-    mode: "off" | "record";
-    enabled: boolean;
-    appends: number;
-    duplicates: number;
-    rejected: number;
-    skipped: number;
-    lastSkipReason?: string;
-  } {
-    return {
-      mode: this.wavePlanDagV2Mode,
-      enabled: this.wavePlanDagV2Mode === "record",
-      ...this.wavePlanDagV2Counts,
-      lastSkipReason: this.wavePlanDagV2LastSkipReason,
-    };
+  listWavePlanDagV2Rehearsals(manifestDigest: string) {
+    return this.wavePlanDagV2.listWavePlanDagV2Rehearsals(manifestDigest);
   }
 
-  /** Read-only store accessors (absent surface when not enabled). */
-  listWavePlanDagV2Admissions(): Extract<WavePlanDagV2StoredEntry, { entryType: "manifest_admitted" }>[] {
-    if (this.wavePlanDagV2Mode === "off") return [];
-    return this.wavePlanDagV2Store?.admissions() ?? [];
+  recordWavePlanDagV2StageBinding(request: Parameters<WavePlanDagV2Recorder["recordWavePlanDagV2StageBinding"]>[0]) {
+    return this.wavePlanDagV2.recordWavePlanDagV2StageBinding(request);
   }
 
-  listWavePlanDagV2Rehearsals(manifestDigest: string): WavePlanDagV2StoredEntry[] {
-    if (this.wavePlanDagV2Mode === "off") return [];
-    return this.wavePlanDagV2Store?.rehearsalsOf(manifestDigest) ?? [];
+  listWavePlanDagV2StageBindings(manifestDigest: string) {
+    return this.wavePlanDagV2.listWavePlanDagV2StageBindings(manifestDigest);
   }
 
-  // --- WavePlanDagV2 stage-to-task binding (#1800 B-2, default off) ---------
-  // Contract: docs/specs/wave-plan-dag-v2/stage-task-binding.md §4–§7 (adopted
-  // by operator ruling 2026-09-14). Same posture as slice 5: mode-gated
-  // (`off` default), ONE explicit write entry that nothing in the broker ever
-  // invokes automatically (D3 — binding is evidence, not authority), read-only
-  // accessors, and inherited ledger semantics (fail-closed restore, semantic
-  // idempotency). The slice-3 intake-record union stays action-free (§8):
-  // binding evidence is never a routing input.
-
-  /**
-   * The single explicit binding write entry (§7). Performs the §4.2
-   * preconditions in contract order — fresh admission + digest equality +
-   * ledger admission (`manifest_not_known`), stage membership
-   * (`unknown_stage`), live task resolution (`task_unknown`/`task_not_open`),
-   * and the §5 mandatory refusal (`duplicate_open_binding`) — then appends
-   * the binding row to the store. Returns `undefined` when off; rejections
-   * and no-ops are always counted in the operator diagnostics.
-   */
-  recordWavePlanDagV2StageBinding(request: {
-    /** Presented manifest payload; re-admitted fresh per §4.2 step 1. */
-    manifest: unknown;
-    manifestDigest: string;
-    stageId: string;
-    taskId: string;
-    bindingSource: "operator" | "hub";
-  }): WavePlanDagV2StageBindingWriteResult | undefined {
-    if (this.wavePlanDagV2Mode === "off") return undefined;
-    const store = (this.wavePlanDagV2Store ??= createWavePlanDagV2RecordStore());
-
-    const admission = admitIsolated(request.manifest);
-    const manifestAdmittedOnLedger =
-      admission.ok && store.admissions().some((row) => row.manifestDigest === admission.manifest.manifestDigest);
-    const boundTaskIds = manifestAdmittedOnLedger
-      ? store
-          .bindingsOf(admission.manifest.manifestDigest)
-          .filter((row) => row.stageId === request.stageId)
-          .map((row) => row.taskId)
-      : [];
-
-    const plan = planWavePlanDagV2StageBinding({
-      request: {
-        manifestDigest: request.manifestDigest,
-        stageId: request.stageId,
-        taskId: request.taskId,
-        bindingSource: request.bindingSource,
-      },
-      admission,
-      manifestAdmittedOnLedger,
-      boundTaskIds,
-      // Status is read live from the broker's task read source on every
-      // call — never cached in the ledger (contract §5).
-      taskStatusOf: (taskId) => this.getTask(taskId)?.status ?? null,
-    });
-    if (!plan.ok) {
-      this.rejectWavePlanDagV2(`stage_binding_rejected:${plan.reason}:${plan.message}`);
-      return plan;
-    }
-
-    const result = store.append([plan.entry]);
-    if (!result.ok) {
-      this.rejectWavePlanDagV2(`stage_binding_rejected:${result.reason}:${result.message}`);
-      return { ok: false, reason: result.reason, message: result.message };
-    }
-    this.commitWavePlanDagV2(result);
-    return {
-      ok: true,
-      entry: plan.entry,
-      followUp: plan.followUp,
-      duplicated: result.skippedDuplicates > 0,
-    };
+  recordWavePlanDagV2ReceiptPayload(payload: unknown, request: unknown) {
+    return this.wavePlanDagV2.recordWavePlanDagV2ReceiptPayload(payload, request);
   }
 
-  /** Read-only binding listing for one manifest (absent surface when off). */
-  listWavePlanDagV2StageBindings(manifestDigest: string): Extract<WavePlanDagV2StoredEntry, { entryType: "stage_task_binding_recorded" }>[] {
-    if (this.wavePlanDagV2Mode === "off") return [];
-    return this.wavePlanDagV2Store?.bindingsOf(manifestDigest) ?? [];
+  wavePlanDagV2StageFrontierProjection(manifestDigest: string, presentedReceipt: WavePlanDagV2ReceiptEvidenceV1 | null) {
+    return this.wavePlanDagV2.wavePlanDagV2StageFrontierProjection(manifestDigest, presentedReceipt);
   }
 
-  /**
-   * The single explicit receipt-payload retention entry (§11.1.3 completion
-   * amendment). Re-admits the presented manifest fresh, requires the ledger
-   * to already hold its `manifest_admitted` row (flow ordering), re-runs the
-   * deterministic dry-run over the presented request, then preserves the
-   * verified receipt payload as a `rehearsal_receipt_payload_recorded` store
-   * row — every field derives from the typed result, never caller strings.
-   * Rehearsal receipts recorded without this entry stay digest-only rows;
-   * the stage-frontier GET reports them as `receipt_payload_not_retained`
-   * instead of guessing. Returns `undefined` when off; rejections and
-   * idempotent replays are always counted in the operator diagnostics.
-   */
-  recordWavePlanDagV2ReceiptPayload(payload: unknown, request: unknown):
-    | {
-        ok: true;
-        entry: Extract<WavePlanDagV2StoredEntry, { entryType: "rehearsal_receipt_payload_recorded" }>;
-        /** True when this call was an identical redelivery (counted no-op). */
-        duplicated: boolean;
-      }
-    | { ok: false; reason: WavePlanDagV2RejectionReason | WavePlanDagV2StoreRejectionReason; message: string }
-    | undefined {
-    if (this.wavePlanDagV2Mode === "off") return undefined;
-    const store = (this.wavePlanDagV2Store ??= createWavePlanDagV2RecordStore());
-
-    const admission = admitIsolated(payload);
-    if (!admission.ok) {
-      this.rejectWavePlanDagV2(`receipt_payload_rejected:${admission.reason}`);
-      return { ok: false, reason: admission.reason, message: admission.message };
-    }
-    // Flow ordering: retention extends evidence the ledger already holds, so
-    // the manifest must have been admitted here first (§4.2 step 1 posture).
-    const manifestAdmittedOnLedger = store.admissions().some(
-      (row) => row.manifestDigest === admission.manifest.manifestDigest,
-    );
-    if (!manifestAdmittedOnLedger) {
-      const reason: WavePlanDagV2StoreRejectionReason = "manifest_not_known";
-      this.rejectWavePlanDagV2(`receipt_payload_rejected:${reason}`);
-      return {
-        ok: false,
-        reason,
-        message: `no admitted manifest ${admission.manifest.manifestDigest} precedes this retention`,
-      };
-    }
-    const run = runWavePlanDagDryRunV2(admission, structuredClone(request));
-    if (!run.ok) {
-      this.rejectWavePlanDagV2(`receipt_payload_rejected:${run.reason}`);
-      return { ok: false, reason: run.reason, message: run.message };
-    }
-    const entry = wavePlanDagV2ReceiptPayloadEntry(run.receipt);
-    const result = store.append([entry]);
-    if (!result.ok) {
-      this.rejectWavePlanDagV2(`receipt_payload_rejected:${result.reason}:${result.message}`);
-      return { ok: false, reason: result.reason, message: result.message };
-    }
-    this.commitWavePlanDagV2(result);
-    return { ok: true, entry, duplicated: result.skippedDuplicates > 0 };
-  }
-
-  /**
-   * §6 frontier projection (read-only, in-process operator surface). The
-   * presented receipt evidence must be the manifest's latest recorded
-   * rehearsal, per §6 `receipt_stale`; `null` is accepted only while the
-   * manifest is admitted-unrehearsed (`receipt_missing`) or the latest
-   * payload is not retained (`receipt_payload_not_retained`). Returns
-   * `undefined` when off. The §11.1.3 stage-frontier GET is served by
-   * {@link wavePlanDagV2StageFrontierProjectionFromLedger}, which sources its
-   * evidence from the store's retained receipt payload.
-   */
-  wavePlanDagV2StageFrontierProjection(
-    manifestDigest: string,
-    presentedReceipt: WavePlanDagV2ReceiptEvidenceV1 | null,
-  ): { operator: WavePlanDagStageFrontierProjectionV1; public: WavePlanDagStageFrontierPublicV1 } | undefined {
-    if (this.wavePlanDagV2Mode === "off") return undefined;
-    const { inputs } = this.wavePlanDagV2FrontierInputs(manifestDigest);
-    return wavePlanDagStageFrontierProjectionV1({ ...inputs, presentedReceipt });
-  }
-
-  /**
-   * Shared ledger reads behind both §6 frontier projections: the manifest's
-   * latest recorded rehearsal digest, its binding rows, and the live task
-   * status / subtree readers over the broker's visible task universe.
-   */
-  private wavePlanDagV2FrontierInputs(manifestDigest: string): {
-    store: WavePlanDagV2RecordStore | undefined;
-    inputs: Omit<
-      Parameters<typeof wavePlanDagStageFrontierProjectionV1>[0],
-      "presentedReceipt" | "latestReceiptPayloadRetained"
-    >;
-  } {
-    const store = this.wavePlanDagV2Store;
-    const receiptRows = (store?.rehearsalsOf(manifestDigest) ?? []).filter(
-      (row): row is Extract<WavePlanDagV2StoredEntry, { entryType: "rehearsal_receipt_recorded" }> =>
-        row.entryType === "rehearsal_receipt_recorded",
-    );
-    const latestReceiptDigest = receiptRows.length > 0
-      ? receiptRows[receiptRows.length - 1].receiptDigest
-      : null;
-    const childTasksByParent = this.wavePlanDagV2ChildTasksByParent();
-    return {
-      store,
-      inputs: {
-        manifestDigest,
-        bindings: store?.bindingsOf(manifestDigest) ?? [],
-        latestReceiptDigest,
-        taskStatusOf: (taskId) => this.getTask(taskId)?.status ?? null,
-        subtreeLeafTaskIds: (taskId) =>
-          this.wavePlanDagV2SubtreeLeafTaskIds(taskId, childTasksByParent),
-      },
-    };
-  }
-
-  /**
-   * §6 frontier projection driven entirely by the ledger — the basis of the
-   * §11.1.3 stage-frontier GET. Evidence comes from the manifest's latest
-   * retained `rehearsal_receipt_payload_recorded` row when it matches the
-   * latest recorded rehearsal digest; a recorded latest rehearsal without a
-   * retained payload refuses as `receipt_payload_not_retained` (never a
-   * guess), and an admitted-unrehearsed manifest refuses as
-   * `receipt_missing`. Returns `undefined` when off.
-   */
-  wavePlanDagV2StageFrontierProjectionFromLedger(
-    manifestDigest: string,
-  ): { operator: WavePlanDagStageFrontierProjectionV1; public: WavePlanDagStageFrontierPublicV1 } | undefined {
-    if (this.wavePlanDagV2Mode === "off") return undefined;
-    const { store, inputs } = this.wavePlanDagV2FrontierInputs(manifestDigest);
-    const { latestReceiptDigest } = inputs;
-    const latestPayload = store?.latestReceiptPayloadOf(manifestDigest);
-    const retained =
-      latestPayload !== undefined
-      && latestReceiptDigest !== null
-      && latestPayload.receiptDigest === latestReceiptDigest;
-    const presentedReceipt: WavePlanDagV2ReceiptEvidenceV1 | null =
-      latestPayload !== undefined && retained
-        ? {
-            manifestDigest: latestPayload.manifestDigest,
-            receiptDigest: latestPayload.receiptDigest,
-            stages: latestPayload.stages,
-          }
-        : null;
-    return wavePlanDagStageFrontierProjectionV1({
-      ...inputs,
-      presentedReceipt,
-      latestReceiptPayloadRetained: retained,
-    });
-  }
-
-  /** Parent→children map over the broker's visible task universe. */
-  private wavePlanDagV2ChildTasksByParent(): Map<string, string[]> {
-    const childTasksByParent = new Map<string, string[]>();
-    for (const task of this.tasks.values()) {
-      if (!task.parentTaskId) continue;
-      const siblings = childTasksByParent.get(task.parentTaskId);
-      if (siblings) siblings.push(task.id);
-      else childTasksByParent.set(task.parentTaskId, [task.id]);
-    }
-    return childTasksByParent;
-  }
-
-  /**
-   * Visible subtree leaves of one task via canonical `parentTaskId` ancestry,
-   * bounded at 1024 visited nodes so a malformed graph cannot inflate the
-   * projection (surface counts clamp independently). `null` when the task
-   * itself does not resolve.
-   */
-  private wavePlanDagV2SubtreeLeafTaskIds(
-    rootTaskId: string,
-    childTasksByParent: Map<string, string[]>,
-  ): string[] | null {
-    if (!this.tasks.has(rootTaskId)) return null;
-    const leaves: string[] = [];
-    const visited = new Set<string>([rootTaskId]);
-    const queue = [rootTaskId];
-    while (queue.length > 0 && visited.size <= 1024) {
-      const taskId = queue.shift() as string;
-      const children = childTasksByParent.get(taskId) ?? [];
-      if (children.length === 0) {
-        leaves.push(taskId);
-        continue;
-      }
-      for (const childId of children) {
-        if (!visited.has(childId)) {
-          visited.add(childId);
-          queue.push(childId);
-        }
-      }
-    }
-    return leaves;
+  wavePlanDagV2StageFrontierProjectionFromLedger(manifestDigest: string) {
+    return this.wavePlanDagV2.wavePlanDagV2StageFrontierProjectionFromLedger(manifestDigest);
   }
 
   // --- Bounded PR review lineage telemetry (#1518 Phases 3b/10/12/14-18) ----
@@ -5181,121 +4799,25 @@ export class InMemoryA2ABroker {
     return task;
   }
 
-  /**
-   * #1799 slice 1: advisory, fail-open attempt-record emission on terminal
-   * transitions. Off unless a store was injected. Errors and unmappable
-   * snapshots are counted, never thrown — recording must not change task
-   * execution (spec §6/§9). Idempotent per task, so the terminal wrappers'
-   * already-terminal early returns re-emit harmlessly as replays.
-   */
+  // --- Task attempt records (#1799 slices 1-2) ---------------------------------
+  // Emission and the advisory history reads live in
+  // task-attempt/broker-recorder.ts (#2620). These delegators keep the public
+  // API and every call site unchanged.
+
   private emitTaskAttemptRecord(task: TaskRecord): void {
-    const store = this.taskAttemptRecordStore;
-    if (store === undefined) return;
-    if (!isTerminalTaskStatus(task.status)) return;
-    try {
-      const outcome = recordBrokerTerminalAttempt(store, {
-        localTaskId: task.id,
-        localBrokerId: this.brokerId ?? "broker-local",
-        status: task.status,
-        cancellationKind: task.cancellation?.kind,
-        everClaimed: task.claimedBy !== undefined,
-        retryOfLocalTaskId: task.retryOfTaskId,
-      });
-      if (outcome.status === "accepted") this.taskAttemptRecordCounts.emitted += 1;
-      else if (outcome.status === "idempotent_replay") this.taskAttemptRecordCounts.replayed += 1;
-      else if (outcome.status === "same_key_payload_conflict") this.taskAttemptRecordCounts.conflicted += 1;
-      else {
-        // Remaining union members (contract_rejected | skipped) both carry a reason.
-        this.taskAttemptRecordCounts.skipped += 1;
-        this.taskAttemptRecordLastSkipReason = outcome.reason;
-      }
-    } catch (error) {
-      this.taskAttemptRecordCounts.skipped += 1;
-      this.taskAttemptRecordLastSkipReason = "emit_error:" + String((error as Error)?.message ?? error);
-    }
+    this.taskAttempts.emitTaskAttemptRecord(task);
   }
 
-  /** Operator-visible #1799 recording diagnostics (no silent failure — #1081 lesson). */
-  taskAttemptRecordDiagnostics(): {
-    enabled: boolean;
-    emitted: number;
-    replayed: number;
-    conflicted: number;
-    skipped: number;
-    lastSkipReason?: string;
-  } {
-    return {
-      enabled: this.taskAttemptRecordStore !== undefined,
-      ...this.taskAttemptRecordCounts,
-      lastSkipReason: this.taskAttemptRecordLastSkipReason,
-    };
+  taskAttemptRecordDiagnostics() {
+    return this.taskAttempts.taskAttemptRecordDiagnostics();
   }
 
-  /**
-   * spec §8 dispatcher same-attempt-history preflight (#1799 slice 2).
-   *
-   * **Advisory only.** The response pins `automaticDeny=false`,
-   * `retryAuthority=not_provided`, `finalizerVerdict=not_provided`,
-   * `successEvidence=false`, `automaticDispatchPolicy=none`. A caller MUST NOT
-   * turn presence, absence, count, class, or code into automatic denial,
-   * retry, finalization, success, or dispatch behavior.
-   *
-   * Returns the **public-safe closed view only** — read diagnostics stay on
-   * {@link taskAttemptReadDiagnostics}, because unusable-row and truncation
-   * counts describe broker-local store health, not the shared contract.
-   *
-   * `undefined` means "no usable view" — surface off, unusable query, or a
-   * store read that failed. It never means "no prior failures"; that is an
-   * empty `priorFailures` on a returned view. Conflating the two is how an
-   * advisory read starts making claims it cannot support.
-   *
-   * Fail-open per spec §9: this never throws and never changes task execution.
-   */
-  taskAttemptHistoryPreflight(query: unknown): TaskAttemptHistoryPreflightResponseV1 | undefined {
-    const store = this.taskAttemptRecordStore;
-    if (store === undefined) return undefined;
-    const parsed = validateTaskAttemptHistoryQuery(query);
-    if (!parsed.ok) {
-      this.taskAttemptReadCounts.rejectedQueries += 1;
-      this.taskAttemptReadLastRejectReason = parsed.reason;
-      return undefined;
-    }
-    try {
-      const records = store.listByRetryRoot(parsed.query.brokerOfRecord, parsed.query.retryRootTaskId);
-      const { preflight, diagnostics } = buildTaskAttemptHistoryPreflight(records, parsed.query);
-      this.taskAttemptReadCounts.served += 1;
-      this.taskAttemptReadCounts.unusableRecords += diagnostics.unusableRecords;
-      this.taskAttemptReadCounts.truncatedEntries += diagnostics.truncatedEntries;
-      return preflight;
-    } catch (error) {
-      this.taskAttemptReadCounts.readErrors += 1;
-      this.taskAttemptReadLastRejectReason = "read_error:" + String((error as Error)?.message ?? error);
-      return undefined;
-    }
+  taskAttemptHistoryPreflight(query: unknown) {
+    return this.taskAttempts.taskAttemptHistoryPreflight(query);
   }
 
-  /**
-   * Operator-only read diagnostics for the #1799 advisory views.
-   *
-   * Deliberately separate from the public projection: unusable-row and
-   * truncation counts are broker-local store health, and the spec §7/§8 views
-   * are closed shapes with nowhere to put them. Keeping them here is the
-   * public/operator projection split — and keeps truncation from being silent.
-   */
-  taskAttemptReadDiagnostics(): {
-    enabled: boolean;
-    served: number;
-    rejectedQueries: number;
-    readErrors: number;
-    unusableRecords: number;
-    truncatedEntries: number;
-    lastRejectReason?: string;
-  } {
-    return {
-      enabled: this.taskAttemptRecordStore !== undefined,
-      ...this.taskAttemptReadCounts,
-      lastRejectReason: this.taskAttemptReadLastRejectReason,
-    };
+  taskAttemptReadDiagnostics() {
+    return this.taskAttempts.taskAttemptReadDiagnostics();
   }
 
   // Stale-task requeue engine (#1289 L-broker-10): the sweep moved to
