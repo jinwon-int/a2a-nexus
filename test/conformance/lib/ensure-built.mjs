@@ -20,6 +20,14 @@ import path from 'node:path';
  */
 export const CONFORMANCE_DIST_PREREQS = [
   {
+    pkg: 'attestation',
+    entries: ['packages/attestation/dist/agent-card-signing.js'],
+  },
+  {
+    pkg: 'review-lifecycle',
+    entries: ['packages/review-lifecycle/dist/canonical-json.js', 'packages/review-lifecycle/dist/scorecard.js'],
+  },
+  {
     pkg: 'broker',
     entries: [
       'packages/broker/dist/core/broker.js',
@@ -28,11 +36,23 @@ export const CONFORMANCE_DIST_PREREQS = [
       'packages/broker/dist/server.js',
       'packages/broker/dist/core/store/store.js',
       'packages/broker/dist/client/broker-client.js',
+      // canonical JSON freeze (#2628)
+      'packages/broker/dist/core/value-guards.js',
+      'packages/broker/dist/shared-state-idempotency-gate-v1.js',
+      'packages/broker/dist/github/terminal-brief-evidence.js',
+      'packages/broker/dist/task-attempt/record.js',
+      'packages/broker/dist/wave-plan-dag-v2/digest.js',
+      'packages/broker/dist/wave-plan-dag-v2/record-store.js',
+      'packages/broker/dist/core/completion/a2a-dialectic-lite-finalizer.js',
     ],
   },
   {
     pkg: 'docker-runner',
-    entries: ['packages/docker-runner/dist/runner.js'],
+    entries: [
+      'packages/docker-runner/dist/runner.js',
+      'packages/docker-runner/dist/source-public-preflight.js',
+      'packages/docker-runner/dist/execution-proof.js',
+    ],
   },
 ];
 

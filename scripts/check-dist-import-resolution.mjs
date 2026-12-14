@@ -186,7 +186,9 @@ export const CORE_PATH_CONSUMERS = {
   // Conformance harness: path.join(root, 'packages/broker/dist/core/...').
   'test/conformance/check-three-component-e2e.mjs': ['dist/core/store/store.js'],
   'test/conformance/check-trace-propagation.mjs': ['dist/core/broker.js'],
-  'test/conformance/lib/ensure-built.mjs': ['dist/core/broker.js', 'dist/core/store/store.js'],
+  'test/conformance/lib/ensure-built.mjs': ['dist/core/broker.js', 'dist/core/completion/a2a-dialectic-lite-finalizer.js', 'dist/core/store/store.js', 'dist/core/value-guards.js'],
+  // Canonical JSON freeze registry (#2628): implementation module paths (data).
+  'test/conformance/lib/canonical-json-freeze.mjs': ['dist/core/completion/a2a-dialectic-lite-finalizer.js', 'dist/core/value-guards.js'],
   // Source imports of the requester-role contract (not compiled output).
   'scripts/a2a-dispatch-round.mjs': ['src/core/transport/requester-role-contract.mjs'],
   'scripts/lib/task-assign-entrypoint.mjs': ['src/core/transport/requester-role-contract.mjs'],

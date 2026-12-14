@@ -440,3 +440,7 @@ function stableId(prefix: string, value: unknown): string {
   const digest = createHash("sha256").update(json).digest("hex").slice(0, 16);
   return `${prefix}:${digest}`;
 }
+
+// Exported under an alias only so the canonical JSON freeze check can pin its
+// bytes (#2628, docs/specs/canonical-json-contract/spec.md). Behavior unchanged.
+export { stableId as dialecticLiteStableId };

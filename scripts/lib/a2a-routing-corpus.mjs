@@ -745,3 +745,7 @@ export function projectCorpusJudgmentInput(record) {
   if (!result.ok) return { ok: false, errors: result.errors };
   return { ok: true, value: structuredClone(result.value.input) };
 }
+
+// Exported under an alias only so the canonical JSON freeze check can pin its
+// bytes (#2628, docs/specs/canonical-json-contract/spec.md). Behavior unchanged.
+export { canonicalJson as routingCorpusCanonicalJson };

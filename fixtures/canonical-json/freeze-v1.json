@@ -1,0 +1,1457 @@
+{
+  "schema": "a2a-nexus.canonical-json-freeze.v1",
+  "contract": "docs/specs/canonical-json-contract/spec.md",
+  "issue": 2628,
+  "decision": "legacy-freeze (owner, 2026-12-14): bytes of every existing family stay as recorded below; new signature or id uses must use rfc8785-jcs-v1 (TS) or rfc8785-jcs-v1-offline (.mjs verifiers); no id migration.",
+  "vectors": [
+    {
+      "id": "null",
+      "input": null
+    },
+    {
+      "id": "true",
+      "input": true
+    },
+    {
+      "id": "integer",
+      "input": 42
+    },
+    {
+      "id": "negative-zero",
+      "input": {
+        "$t": "-0"
+      }
+    },
+    {
+      "id": "float",
+      "input": 0.1
+    },
+    {
+      "id": "large-float",
+      "input": 1e+21
+    },
+    {
+      "id": "small-float",
+      "input": 1e-7
+    },
+    {
+      "id": "max-safe-plus-one",
+      "input": 9007199254740992
+    },
+    {
+      "id": "nan",
+      "input": {
+        "$t": "nan"
+      }
+    },
+    {
+      "id": "infinity",
+      "input": {
+        "$t": "inf"
+      }
+    },
+    {
+      "id": "ascii-string",
+      "input": "abc"
+    },
+    {
+      "id": "non-ascii-string",
+      "input": "é😀"
+    },
+    {
+      "id": "lone-surrogate",
+      "input": {
+        "$t": "utf16",
+        "v": [
+          55296
+        ]
+      }
+    },
+    {
+      "id": "escapes",
+      "input": "a\"b\\c\n\u0001"
+    },
+    {
+      "id": "empty-object",
+      "input": {}
+    },
+    {
+      "id": "empty-array",
+      "input": []
+    },
+    {
+      "id": "key-order-ascii",
+      "input": {
+        "b": 1,
+        "a": 2,
+        "A": 3,
+        "a b": 4
+      }
+    },
+    {
+      "id": "key-order-utf16",
+      "input": {
+        "": 1,
+        "😀": 2
+      }
+    },
+    {
+      "id": "nested",
+      "input": {
+        "z": [
+          3,
+          {
+            "y": null,
+            "x": true
+          }
+        ],
+        "a": "s"
+      }
+    },
+    {
+      "id": "undefined-member",
+      "input": {
+        "a": 1,
+        "b": {
+          "$t": "undefined"
+        }
+      }
+    },
+    {
+      "id": "undefined-element",
+      "input": [
+        1,
+        {
+          "$t": "undefined"
+        },
+        2
+      ]
+    },
+    {
+      "id": "array-hole",
+      "input": [
+        1,
+        {
+          "$t": "hole"
+        },
+        2
+      ]
+    },
+    {
+      "id": "top-level-undefined",
+      "input": {
+        "$t": "undefined"
+      }
+    },
+    {
+      "id": "nan-member",
+      "input": {
+        "x": {
+          "$t": "nan"
+        }
+      }
+    },
+    {
+      "id": "null-member",
+      "input": {
+        "x": null
+      }
+    },
+    {
+      "id": "date-member-2020",
+      "input": {
+        "d": {
+          "$t": "date",
+          "v": "2020-01-01T00:00:00.000Z"
+        }
+      }
+    },
+    {
+      "id": "date-member-2030",
+      "input": {
+        "d": {
+          "$t": "date",
+          "v": "2030-01-01T00:00:00.000Z"
+        }
+      }
+    },
+    {
+      "id": "map-member",
+      "input": {
+        "m": {
+          "$t": "map",
+          "v": [
+            [
+              "k",
+              1
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "id": "tojson-member",
+      "input": {
+        "t": {
+          "$t": "tojson",
+          "v": "projected"
+        }
+      }
+    },
+    {
+      "id": "insertion-order",
+      "input": {
+        "b": 1,
+        "a": 1
+      }
+    }
+  ],
+  "families": {
+    "rfc8785-jcs-v1": {
+      "newUses": "allowed",
+      "summary": "RFC 8785 JCS as implemented in-process: UTF-16 code-unit key order, ES6 numbers, undefined members dropped, undefined elements -> null, toJSON honored, NaN/Infinity/non-plain objects throw. The only form allowed for new signature or id uses (TS).",
+      "outcomes": {
+        "null": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "true": {
+          "out": "true",
+          "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+        },
+        "integer": {
+          "out": "42",
+          "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+        },
+        "negative-zero": {
+          "out": "0",
+          "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+        },
+        "float": {
+          "out": "0.1",
+          "sha256": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310"
+        },
+        "large-float": {
+          "out": "1e+21",
+          "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+        },
+        "small-float": {
+          "out": "1e-7",
+          "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+        },
+        "max-safe-plus-one": {
+          "out": "9007199254740992",
+          "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+        },
+        "nan": {
+          "throws": true
+        },
+        "infinity": {
+          "throws": true
+        },
+        "ascii-string": {
+          "out": "\"abc\"",
+          "sha256": "6cc43f858fbb763301637b5af970e2a46b46f461f27e5a0f41e009c59b827b25"
+        },
+        "non-ascii-string": {
+          "out": "\"é😀\"",
+          "sha256": "5120b0dbdd5539f03b48389a6740c87aa497758ca96b3d69165453c9e01f3235"
+        },
+        "lone-surrogate": {
+          "out": "\"\\ud800\"",
+          "sha256": "8c0c59dd0d275aadcd462a5fe12eb352cbdfeaf961eae4f85a4660521df7d2f5"
+        },
+        "escapes": {
+          "out": "\"a\\\"b\\\\c\\n\\u0001\"",
+          "sha256": "96af7ecfc7fc91ec1e45b58c09906a7b72fe4ba8554c3737730770f150604656"
+        },
+        "empty-object": {
+          "out": "{}",
+          "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "empty-array": {
+          "out": "[]",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "key-order-ascii": {
+          "out": "{\"A\":3,\"a\":2,\"a b\":4,\"b\":1}",
+          "sha256": "2a0b16860864e5ee1bd64b96bea157878f327b2aa9ece3eb3319651acd6e2c9b"
+        },
+        "key-order-utf16": {
+          "out": "{\"😀\":2,\"\":1}",
+          "sha256": "28c95d1bbb2209223307e62f489020e8f9e0cfa16adf2daf6d88127a1e8dd22a"
+        },
+        "nested": {
+          "out": "{\"a\":\"s\",\"z\":[3,{\"x\":true,\"y\":null}]}",
+          "sha256": "0c77cd2ea9d13f0318f50c089a91dde66c67ec7646673981ae9d83b78a76212a"
+        },
+        "undefined-member": {
+          "out": "{\"a\":1}",
+          "sha256": "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+        },
+        "undefined-element": {
+          "out": "[1,null,2]",
+          "sha256": "1c23fa80cb2ff873ebd7b1ab23948cef02042de199810c9a58dc7e01ba709967"
+        },
+        "array-hole": {
+          "out": "[1,,2]",
+          "sha256": "1b4a2022b0702d87a15a49f031e9795ab6824cb3945c106bcfa5ad55c2e945cc"
+        },
+        "top-level-undefined": {
+          "throws": true
+        },
+        "nan-member": {
+          "throws": true
+        },
+        "null-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "date-member-2020": {
+          "out": "{\"d\":\"2020-01-01T00:00:00.000Z\"}",
+          "sha256": "6cb713b22a9cd8bb6c9cb4596c021febecf3908c6da47bc2176131d14502a7d7"
+        },
+        "date-member-2030": {
+          "out": "{\"d\":\"2030-01-01T00:00:00.000Z\"}",
+          "sha256": "a7f6241d581f67fe408a0a2714f3f66947fd98553f4a88e843dd47f98dfe76ab"
+        },
+        "map-member": {
+          "throws": true
+        },
+        "tojson-member": {
+          "out": "{\"t\":\"projected\"}",
+          "sha256": "5d833e4b6ae3461f370f837376e1ba36d0d316ec371fc6c090ef74cf373e3bee"
+        },
+        "insertion-order": {
+          "out": "{\"a\":1,\"b\":1}",
+          "sha256": "4dad51ac41eb73862fce375fae85ba13711fd19f1b26d8e4b1f9fa405c3d5adf"
+        }
+      }
+    },
+    "rfc8785-jcs-v1-offline": {
+      "newUses": "allowed",
+      "summary": "Broker-independent JCS copy for offline verifiers. Same bytes as rfc8785-jcs-v1 for every JSON-representable input; differs only for in-memory values JSON.parse never produces (Date and Map -> {}, an object with toJSON throws). The only form allowed for new uses in .mjs verifiers.",
+      "outcomes": {
+        "null": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "true": {
+          "out": "true",
+          "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+        },
+        "integer": {
+          "out": "42",
+          "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+        },
+        "negative-zero": {
+          "out": "0",
+          "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+        },
+        "float": {
+          "out": "0.1",
+          "sha256": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310"
+        },
+        "large-float": {
+          "out": "1e+21",
+          "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+        },
+        "small-float": {
+          "out": "1e-7",
+          "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+        },
+        "max-safe-plus-one": {
+          "out": "9007199254740992",
+          "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+        },
+        "nan": {
+          "throws": true
+        },
+        "infinity": {
+          "throws": true
+        },
+        "ascii-string": {
+          "out": "\"abc\"",
+          "sha256": "6cc43f858fbb763301637b5af970e2a46b46f461f27e5a0f41e009c59b827b25"
+        },
+        "non-ascii-string": {
+          "out": "\"é😀\"",
+          "sha256": "5120b0dbdd5539f03b48389a6740c87aa497758ca96b3d69165453c9e01f3235"
+        },
+        "lone-surrogate": {
+          "out": "\"\\ud800\"",
+          "sha256": "8c0c59dd0d275aadcd462a5fe12eb352cbdfeaf961eae4f85a4660521df7d2f5"
+        },
+        "escapes": {
+          "out": "\"a\\\"b\\\\c\\n\\u0001\"",
+          "sha256": "96af7ecfc7fc91ec1e45b58c09906a7b72fe4ba8554c3737730770f150604656"
+        },
+        "empty-object": {
+          "out": "{}",
+          "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "empty-array": {
+          "out": "[]",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "key-order-ascii": {
+          "out": "{\"A\":3,\"a\":2,\"a b\":4,\"b\":1}",
+          "sha256": "2a0b16860864e5ee1bd64b96bea157878f327b2aa9ece3eb3319651acd6e2c9b"
+        },
+        "key-order-utf16": {
+          "out": "{\"😀\":2,\"\":1}",
+          "sha256": "28c95d1bbb2209223307e62f489020e8f9e0cfa16adf2daf6d88127a1e8dd22a"
+        },
+        "nested": {
+          "out": "{\"a\":\"s\",\"z\":[3,{\"x\":true,\"y\":null}]}",
+          "sha256": "0c77cd2ea9d13f0318f50c089a91dde66c67ec7646673981ae9d83b78a76212a"
+        },
+        "undefined-member": {
+          "out": "{\"a\":1}",
+          "sha256": "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+        },
+        "undefined-element": {
+          "out": "[1,null,2]",
+          "sha256": "1c23fa80cb2ff873ebd7b1ab23948cef02042de199810c9a58dc7e01ba709967"
+        },
+        "array-hole": {
+          "out": "[1,,2]",
+          "sha256": "1b4a2022b0702d87a15a49f031e9795ab6824cb3945c106bcfa5ad55c2e945cc"
+        },
+        "top-level-undefined": {
+          "throws": true
+        },
+        "nan-member": {
+          "throws": true
+        },
+        "null-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "date-member-2020": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "date-member-2030": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "map-member": {
+          "out": "{\"m\":{}}",
+          "sha256": "e44545c9abc3455c9656c866fc8fa1c67de29efb3f80b5cd67a196e7747a3651"
+        },
+        "tojson-member": {
+          "throws": true
+        },
+        "insertion-order": {
+          "out": "{\"a\":1,\"b\":1}",
+          "sha256": "4dad51ac41eb73862fce375fae85ba13711fd19f1b26d8e4b1f9fa405c3d5adf"
+        }
+      }
+    },
+    "legacy-stable-v1": {
+      "newUses": "forbidden",
+      "summary": "Frozen. Sorted keys; an undefined member is kept as the bare token undefined and an undefined element or hole becomes an empty slot (output is not valid JSON); NaN/Infinity -> null; Date and Map -> {}; toJSON ignored; top-level undefined returns a non-string.",
+      "outcomes": {
+        "null": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "true": {
+          "out": "true",
+          "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+        },
+        "integer": {
+          "out": "42",
+          "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+        },
+        "negative-zero": {
+          "out": "0",
+          "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+        },
+        "float": {
+          "out": "0.1",
+          "sha256": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310"
+        },
+        "large-float": {
+          "out": "1e+21",
+          "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+        },
+        "small-float": {
+          "out": "1e-7",
+          "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+        },
+        "max-safe-plus-one": {
+          "out": "9007199254740992",
+          "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+        },
+        "nan": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "infinity": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "ascii-string": {
+          "out": "\"abc\"",
+          "sha256": "6cc43f858fbb763301637b5af970e2a46b46f461f27e5a0f41e009c59b827b25"
+        },
+        "non-ascii-string": {
+          "out": "\"é😀\"",
+          "sha256": "5120b0dbdd5539f03b48389a6740c87aa497758ca96b3d69165453c9e01f3235"
+        },
+        "lone-surrogate": {
+          "out": "\"\\ud800\"",
+          "sha256": "8c0c59dd0d275aadcd462a5fe12eb352cbdfeaf961eae4f85a4660521df7d2f5"
+        },
+        "escapes": {
+          "out": "\"a\\\"b\\\\c\\n\\u0001\"",
+          "sha256": "96af7ecfc7fc91ec1e45b58c09906a7b72fe4ba8554c3737730770f150604656"
+        },
+        "empty-object": {
+          "out": "{}",
+          "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "empty-array": {
+          "out": "[]",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "key-order-ascii": {
+          "out": "{\"A\":3,\"a\":2,\"a b\":4,\"b\":1}",
+          "sha256": "2a0b16860864e5ee1bd64b96bea157878f327b2aa9ece3eb3319651acd6e2c9b"
+        },
+        "key-order-utf16": {
+          "out": "{\"😀\":2,\"\":1}",
+          "sha256": "28c95d1bbb2209223307e62f489020e8f9e0cfa16adf2daf6d88127a1e8dd22a"
+        },
+        "nested": {
+          "out": "{\"a\":\"s\",\"z\":[3,{\"x\":true,\"y\":null}]}",
+          "sha256": "0c77cd2ea9d13f0318f50c089a91dde66c67ec7646673981ae9d83b78a76212a"
+        },
+        "undefined-member": {
+          "out": "{\"a\":1,\"b\":undefined}",
+          "sha256": "420b9e400f5632d0d1dabe16b70130f95a1cc325ee108b2c121c9e96dbd772a5"
+        },
+        "undefined-element": {
+          "out": "[1,,2]",
+          "sha256": "1b4a2022b0702d87a15a49f031e9795ab6824cb3945c106bcfa5ad55c2e945cc"
+        },
+        "array-hole": {
+          "out": "[1,,2]",
+          "sha256": "1b4a2022b0702d87a15a49f031e9795ab6824cb3945c106bcfa5ad55c2e945cc"
+        },
+        "top-level-undefined": {
+          "type": "undefined"
+        },
+        "nan-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "null-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "date-member-2020": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "date-member-2030": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "map-member": {
+          "out": "{\"m\":{}}",
+          "sha256": "e44545c9abc3455c9656c866fc8fa1c67de29efb3f80b5cd67a196e7747a3651"
+        },
+        "tojson-member": {
+          "out": "{\"t\":{\"toJSON\":undefined}}",
+          "sha256": "df1a6d873533fa11da77964dba8abba80e5810afc50bcae693b568dc23f4be81"
+        },
+        "insertion-order": {
+          "out": "{\"a\":1,\"b\":1}",
+          "sha256": "4dad51ac41eb73862fce375fae85ba13711fd19f1b26d8e4b1f9fa405c3d5adf"
+        }
+      }
+    },
+    "legacy-drop-undefined-v1": {
+      "newUses": "forbidden",
+      "summary": "Frozen. Sorted keys; undefined members dropped; undefined elements and top-level undefined -> null; NaN/Infinity -> null; Date and Map -> {}; toJSON ignored.",
+      "outcomes": {
+        "null": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "true": {
+          "out": "true",
+          "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+        },
+        "integer": {
+          "out": "42",
+          "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+        },
+        "negative-zero": {
+          "out": "0",
+          "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+        },
+        "float": {
+          "out": "0.1",
+          "sha256": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310"
+        },
+        "large-float": {
+          "out": "1e+21",
+          "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+        },
+        "small-float": {
+          "out": "1e-7",
+          "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+        },
+        "max-safe-plus-one": {
+          "out": "9007199254740992",
+          "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+        },
+        "nan": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "infinity": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "ascii-string": {
+          "out": "\"abc\"",
+          "sha256": "6cc43f858fbb763301637b5af970e2a46b46f461f27e5a0f41e009c59b827b25"
+        },
+        "non-ascii-string": {
+          "out": "\"é😀\"",
+          "sha256": "5120b0dbdd5539f03b48389a6740c87aa497758ca96b3d69165453c9e01f3235"
+        },
+        "lone-surrogate": {
+          "out": "\"\\ud800\"",
+          "sha256": "8c0c59dd0d275aadcd462a5fe12eb352cbdfeaf961eae4f85a4660521df7d2f5"
+        },
+        "escapes": {
+          "out": "\"a\\\"b\\\\c\\n\\u0001\"",
+          "sha256": "96af7ecfc7fc91ec1e45b58c09906a7b72fe4ba8554c3737730770f150604656"
+        },
+        "empty-object": {
+          "out": "{}",
+          "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "empty-array": {
+          "out": "[]",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "key-order-ascii": {
+          "out": "{\"A\":3,\"a\":2,\"a b\":4,\"b\":1}",
+          "sha256": "2a0b16860864e5ee1bd64b96bea157878f327b2aa9ece3eb3319651acd6e2c9b"
+        },
+        "key-order-utf16": {
+          "out": "{\"😀\":2,\"\":1}",
+          "sha256": "28c95d1bbb2209223307e62f489020e8f9e0cfa16adf2daf6d88127a1e8dd22a"
+        },
+        "nested": {
+          "out": "{\"a\":\"s\",\"z\":[3,{\"x\":true,\"y\":null}]}",
+          "sha256": "0c77cd2ea9d13f0318f50c089a91dde66c67ec7646673981ae9d83b78a76212a"
+        },
+        "undefined-member": {
+          "out": "{\"a\":1}",
+          "sha256": "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+        },
+        "undefined-element": {
+          "out": "[1,null,2]",
+          "sha256": "1c23fa80cb2ff873ebd7b1ab23948cef02042de199810c9a58dc7e01ba709967"
+        },
+        "array-hole": {
+          "out": "[1,,2]",
+          "sha256": "1b4a2022b0702d87a15a49f031e9795ab6824cb3945c106bcfa5ad55c2e945cc"
+        },
+        "top-level-undefined": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "nan-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "null-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "date-member-2020": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "date-member-2030": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "map-member": {
+          "out": "{\"m\":{}}",
+          "sha256": "e44545c9abc3455c9656c866fc8fa1c67de29efb3f80b5cd67a196e7747a3651"
+        },
+        "tojson-member": {
+          "out": "{\"t\":{\"toJSON\":null}}",
+          "sha256": "a591f1a5ab98cff6261e7a8e29ed229be505d59af77b166b7abe01d712c84780"
+        },
+        "insertion-order": {
+          "out": "{\"a\":1,\"b\":1}",
+          "sha256": "4dad51ac41eb73862fce375fae85ba13711fd19f1b26d8e4b1f9fa405c3d5adf"
+        }
+      }
+    },
+    "legacy-sort-then-stringify-v1": {
+      "newUses": "forbidden",
+      "summary": "Frozen. Keys sorted into a copy, then JSON.stringify: undefined members dropped, undefined elements and holes -> null, toJSON honored for plain objects, Date and Map -> {}; top-level undefined returns a non-string.",
+      "outcomes": {
+        "null": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "true": {
+          "out": "true",
+          "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+        },
+        "integer": {
+          "out": "42",
+          "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+        },
+        "negative-zero": {
+          "out": "0",
+          "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+        },
+        "float": {
+          "out": "0.1",
+          "sha256": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310"
+        },
+        "large-float": {
+          "out": "1e+21",
+          "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+        },
+        "small-float": {
+          "out": "1e-7",
+          "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+        },
+        "max-safe-plus-one": {
+          "out": "9007199254740992",
+          "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+        },
+        "nan": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "infinity": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "ascii-string": {
+          "out": "\"abc\"",
+          "sha256": "6cc43f858fbb763301637b5af970e2a46b46f461f27e5a0f41e009c59b827b25"
+        },
+        "non-ascii-string": {
+          "out": "\"é😀\"",
+          "sha256": "5120b0dbdd5539f03b48389a6740c87aa497758ca96b3d69165453c9e01f3235"
+        },
+        "lone-surrogate": {
+          "out": "\"\\ud800\"",
+          "sha256": "8c0c59dd0d275aadcd462a5fe12eb352cbdfeaf961eae4f85a4660521df7d2f5"
+        },
+        "escapes": {
+          "out": "\"a\\\"b\\\\c\\n\\u0001\"",
+          "sha256": "96af7ecfc7fc91ec1e45b58c09906a7b72fe4ba8554c3737730770f150604656"
+        },
+        "empty-object": {
+          "out": "{}",
+          "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "empty-array": {
+          "out": "[]",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "key-order-ascii": {
+          "out": "{\"A\":3,\"a\":2,\"a b\":4,\"b\":1}",
+          "sha256": "2a0b16860864e5ee1bd64b96bea157878f327b2aa9ece3eb3319651acd6e2c9b"
+        },
+        "key-order-utf16": {
+          "out": "{\"😀\":2,\"\":1}",
+          "sha256": "28c95d1bbb2209223307e62f489020e8f9e0cfa16adf2daf6d88127a1e8dd22a"
+        },
+        "nested": {
+          "out": "{\"a\":\"s\",\"z\":[3,{\"x\":true,\"y\":null}]}",
+          "sha256": "0c77cd2ea9d13f0318f50c089a91dde66c67ec7646673981ae9d83b78a76212a"
+        },
+        "undefined-member": {
+          "out": "{\"a\":1}",
+          "sha256": "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+        },
+        "undefined-element": {
+          "out": "[1,null,2]",
+          "sha256": "1c23fa80cb2ff873ebd7b1ab23948cef02042de199810c9a58dc7e01ba709967"
+        },
+        "array-hole": {
+          "out": "[1,null,2]",
+          "sha256": "1c23fa80cb2ff873ebd7b1ab23948cef02042de199810c9a58dc7e01ba709967"
+        },
+        "top-level-undefined": {
+          "type": "undefined"
+        },
+        "nan-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "null-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "date-member-2020": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "date-member-2030": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "map-member": {
+          "out": "{\"m\":{}}",
+          "sha256": "e44545c9abc3455c9656c866fc8fa1c67de29efb3f80b5cd67a196e7747a3651"
+        },
+        "tojson-member": {
+          "out": "{\"t\":\"projected\"}",
+          "sha256": "5d833e4b6ae3461f370f837376e1ba36d0d316ec371fc6c090ef74cf373e3bee"
+        },
+        "insertion-order": {
+          "out": "{\"a\":1,\"b\":1}",
+          "sha256": "4dad51ac41eb73862fce375fae85ba13711fd19f1b26d8e4b1f9fa405c3d5adf"
+        }
+      }
+    },
+    "legacy-routing-corpus-v1": {
+      "newUses": "forbidden",
+      "summary": "Frozen. Sorted keys; undefined members and elements -> null; holes stay empty; Date and Map -> {}; toJSON ignored.",
+      "outcomes": {
+        "null": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "true": {
+          "out": "true",
+          "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+        },
+        "integer": {
+          "out": "42",
+          "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+        },
+        "negative-zero": {
+          "out": "0",
+          "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+        },
+        "float": {
+          "out": "0.1",
+          "sha256": "14be4b45f18e0d8c67b4f719b5144eee88497e413709d11d85b096d8e2346310"
+        },
+        "large-float": {
+          "out": "1e+21",
+          "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+        },
+        "small-float": {
+          "out": "1e-7",
+          "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+        },
+        "max-safe-plus-one": {
+          "out": "9007199254740992",
+          "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+        },
+        "nan": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "infinity": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "ascii-string": {
+          "out": "\"abc\"",
+          "sha256": "6cc43f858fbb763301637b5af970e2a46b46f461f27e5a0f41e009c59b827b25"
+        },
+        "non-ascii-string": {
+          "out": "\"é😀\"",
+          "sha256": "5120b0dbdd5539f03b48389a6740c87aa497758ca96b3d69165453c9e01f3235"
+        },
+        "lone-surrogate": {
+          "out": "\"\\ud800\"",
+          "sha256": "8c0c59dd0d275aadcd462a5fe12eb352cbdfeaf961eae4f85a4660521df7d2f5"
+        },
+        "escapes": {
+          "out": "\"a\\\"b\\\\c\\n\\u0001\"",
+          "sha256": "96af7ecfc7fc91ec1e45b58c09906a7b72fe4ba8554c3737730770f150604656"
+        },
+        "empty-object": {
+          "out": "{}",
+          "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "empty-array": {
+          "out": "[]",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "key-order-ascii": {
+          "out": "{\"A\":3,\"a\":2,\"a b\":4,\"b\":1}",
+          "sha256": "2a0b16860864e5ee1bd64b96bea157878f327b2aa9ece3eb3319651acd6e2c9b"
+        },
+        "key-order-utf16": {
+          "out": "{\"😀\":2,\"\":1}",
+          "sha256": "28c95d1bbb2209223307e62f489020e8f9e0cfa16adf2daf6d88127a1e8dd22a"
+        },
+        "nested": {
+          "out": "{\"a\":\"s\",\"z\":[3,{\"x\":true,\"y\":null}]}",
+          "sha256": "0c77cd2ea9d13f0318f50c089a91dde66c67ec7646673981ae9d83b78a76212a"
+        },
+        "undefined-member": {
+          "out": "{\"a\":1,\"b\":null}",
+          "sha256": "46e0ff59f6164548317489fbea1133a48f7a83c325c3535e44559c9619afb76b"
+        },
+        "undefined-element": {
+          "out": "[1,null,2]",
+          "sha256": "1c23fa80cb2ff873ebd7b1ab23948cef02042de199810c9a58dc7e01ba709967"
+        },
+        "array-hole": {
+          "out": "[1,,2]",
+          "sha256": "1b4a2022b0702d87a15a49f031e9795ab6824cb3945c106bcfa5ad55c2e945cc"
+        },
+        "top-level-undefined": {
+          "out": "null",
+          "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        },
+        "nan-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "null-member": {
+          "out": "{\"x\":null}",
+          "sha256": "c6b8df5aba33a39cbdee46ffaf77fae93ea2aa7d99d66408162b05a42105bd71"
+        },
+        "date-member-2020": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "date-member-2030": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "map-member": {
+          "out": "{\"m\":{}}",
+          "sha256": "e44545c9abc3455c9656c866fc8fa1c67de29efb3f80b5cd67a196e7747a3651"
+        },
+        "tojson-member": {
+          "out": "{\"t\":{\"toJSON\":null}}",
+          "sha256": "a591f1a5ab98cff6261e7a8e29ed229be505d59af77b166b7abe01d712c84780"
+        },
+        "insertion-order": {
+          "out": "{\"a\":1,\"b\":1}",
+          "sha256": "4dad51ac41eb73862fce375fae85ba13711fd19f1b26d8e4b1f9fa405c3d5adf"
+        }
+      }
+    },
+    "task-attempt-strict-v1": {
+      "newUses": "forbidden",
+      "summary": "Frozen. Domain-restricted: ASCII strings and safe integers only; null throws; other values outside the domain throw.",
+      "outcomes": {
+        "null": {
+          "throws": true
+        },
+        "true": {
+          "out": "true",
+          "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+        },
+        "integer": {
+          "out": "42",
+          "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+        },
+        "negative-zero": {
+          "out": "0",
+          "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+        },
+        "float": {
+          "throws": true
+        },
+        "large-float": {
+          "throws": true
+        },
+        "small-float": {
+          "throws": true
+        },
+        "max-safe-plus-one": {
+          "throws": true
+        },
+        "nan": {
+          "throws": true
+        },
+        "infinity": {
+          "throws": true
+        },
+        "ascii-string": {
+          "out": "\"abc\"",
+          "sha256": "6cc43f858fbb763301637b5af970e2a46b46f461f27e5a0f41e009c59b827b25"
+        },
+        "non-ascii-string": {
+          "throws": true
+        },
+        "lone-surrogate": {
+          "throws": true
+        },
+        "escapes": {
+          "out": "\"a\\\"b\\\\c\\n\\u0001\"",
+          "sha256": "96af7ecfc7fc91ec1e45b58c09906a7b72fe4ba8554c3737730770f150604656"
+        },
+        "empty-object": {
+          "out": "{}",
+          "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "empty-array": {
+          "out": "[]",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "key-order-ascii": {
+          "out": "{\"A\":3,\"a\":2,\"a b\":4,\"b\":1}",
+          "sha256": "2a0b16860864e5ee1bd64b96bea157878f327b2aa9ece3eb3319651acd6e2c9b"
+        },
+        "key-order-utf16": {
+          "out": "{\"😀\":2,\"\":1}",
+          "sha256": "28c95d1bbb2209223307e62f489020e8f9e0cfa16adf2daf6d88127a1e8dd22a"
+        },
+        "nested": {
+          "throws": true
+        },
+        "undefined-member": {
+          "throws": true
+        },
+        "undefined-element": {
+          "throws": true
+        },
+        "array-hole": {
+          "out": "[1,,2]",
+          "sha256": "1b4a2022b0702d87a15a49f031e9795ab6824cb3945c106bcfa5ad55c2e945cc"
+        },
+        "top-level-undefined": {
+          "throws": true
+        },
+        "nan-member": {
+          "throws": true
+        },
+        "null-member": {
+          "throws": true
+        },
+        "date-member-2020": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "date-member-2030": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "map-member": {
+          "out": "{\"m\":{}}",
+          "sha256": "e44545c9abc3455c9656c866fc8fa1c67de29efb3f80b5cd67a196e7747a3651"
+        },
+        "tojson-member": {
+          "throws": true
+        },
+        "insertion-order": {
+          "out": "{\"a\":1,\"b\":1}",
+          "sha256": "4dad51ac41eb73862fce375fae85ba13711fd19f1b26d8e4b1f9fa405c3d5adf"
+        }
+      }
+    },
+    "wave-plan-dag-v2-digest-v1": {
+      "newUses": "forbidden",
+      "summary": "Frozen. Domain-restricted per wave-plan DAG v2 spec section 6: printable ASCII strings and safe integers only; null throws.",
+      "outcomes": {
+        "null": {
+          "throws": true
+        },
+        "true": {
+          "out": "true",
+          "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+        },
+        "integer": {
+          "out": "42",
+          "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+        },
+        "negative-zero": {
+          "out": "0",
+          "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+        },
+        "float": {
+          "throws": true
+        },
+        "large-float": {
+          "throws": true
+        },
+        "small-float": {
+          "throws": true
+        },
+        "max-safe-plus-one": {
+          "throws": true
+        },
+        "nan": {
+          "throws": true
+        },
+        "infinity": {
+          "throws": true
+        },
+        "ascii-string": {
+          "out": "\"abc\"",
+          "sha256": "6cc43f858fbb763301637b5af970e2a46b46f461f27e5a0f41e009c59b827b25"
+        },
+        "non-ascii-string": {
+          "throws": true
+        },
+        "lone-surrogate": {
+          "throws": true
+        },
+        "escapes": {
+          "throws": true
+        },
+        "empty-object": {
+          "out": "{}",
+          "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        },
+        "empty-array": {
+          "out": "[]",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        "key-order-ascii": {
+          "out": "{\"A\":3,\"a\":2,\"a b\":4,\"b\":1}",
+          "sha256": "2a0b16860864e5ee1bd64b96bea157878f327b2aa9ece3eb3319651acd6e2c9b"
+        },
+        "key-order-utf16": {
+          "out": "{\"😀\":2,\"\":1}",
+          "sha256": "28c95d1bbb2209223307e62f489020e8f9e0cfa16adf2daf6d88127a1e8dd22a"
+        },
+        "nested": {
+          "throws": true
+        },
+        "undefined-member": {
+          "throws": true
+        },
+        "undefined-element": {
+          "throws": true
+        },
+        "array-hole": {
+          "out": "[1,,2]",
+          "sha256": "1b4a2022b0702d87a15a49f031e9795ab6824cb3945c106bcfa5ad55c2e945cc"
+        },
+        "top-level-undefined": {
+          "throws": true
+        },
+        "nan-member": {
+          "throws": true
+        },
+        "null-member": {
+          "throws": true
+        },
+        "date-member-2020": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "date-member-2030": {
+          "out": "{\"d\":{}}",
+          "sha256": "3b00cec27361af5a2e70eaf003bdbc0c8574bdc29802685d1ec7335bbdf9fc87"
+        },
+        "map-member": {
+          "out": "{\"m\":{}}",
+          "sha256": "e44545c9abc3455c9656c866fc8fa1c67de29efb3f80b5cd67a196e7747a3651"
+        },
+        "tojson-member": {
+          "throws": true
+        },
+        "insertion-order": {
+          "out": "{\"a\":1,\"b\":1}",
+          "sha256": "4dad51ac41eb73862fce375fae85ba13711fd19f1b26d8e4b1f9fa405c3d5adf"
+        }
+      }
+    },
+    "unsorted-json-id-v1": {
+      "newUses": "forbidden",
+      "summary": "Frozen. Plain JSON.stringify without key sorting: the same object built in a different key order yields a different id.",
+      "outcomes": {
+        "null": {
+          "out": "pin:74234e98afe7498f",
+          "sha256": "44e0d9715243f5dce77eae188510e94d98928e92ce926d23c7233a44c2704e3c"
+        },
+        "true": {
+          "out": "pin:b5bea41b6c623f7c",
+          "sha256": "6ee9d366f5f63e825af265a2bf08216650721c58e1b89f5910843ab17f63ae26"
+        },
+        "integer": {
+          "out": "pin:73475cb40a568e8d",
+          "sha256": "276cd5399590b935010876c36c56f9b7ea9eceaa42bf86657865794b8e292579"
+        },
+        "negative-zero": {
+          "out": "pin:5feceb66ffc86f38",
+          "sha256": "863f26c33dd2cc79b1f582abc5652bdb6db689b8f379977cfa2fe13ebf4f5b94"
+        },
+        "float": {
+          "out": "pin:14be4b45f18e0d8c",
+          "sha256": "a752228a1bedab898ef62d7aca34d53440907511556ae351c527386cc87db61a"
+        },
+        "large-float": {
+          "out": "pin:241c4643fa70b1dc",
+          "sha256": "3e03394c39fc4ce3b10a196f8270bec24dcfd87eabd3cbcf17be4beb2b49e5f7"
+        },
+        "small-float": {
+          "out": "pin:5b33e02f2c5103a0",
+          "sha256": "cfacf1b2404196bc72ab71c5720cb62570cd9fe9f933bf292e8e904dbc6ec736"
+        },
+        "max-safe-plus-one": {
+          "out": "pin:c681da39d7273a6a",
+          "sha256": "27bee90543b88aa1b92ebbd974717fec62dd9e109f4524b099be6402c264ec0e"
+        },
+        "nan": {
+          "out": "pin:74234e98afe7498f",
+          "sha256": "44e0d9715243f5dce77eae188510e94d98928e92ce926d23c7233a44c2704e3c"
+        },
+        "infinity": {
+          "out": "pin:74234e98afe7498f",
+          "sha256": "44e0d9715243f5dce77eae188510e94d98928e92ce926d23c7233a44c2704e3c"
+        },
+        "ascii-string": {
+          "out": "pin:6cc43f858fbb7633",
+          "sha256": "41475c60ef4bd7972e7a399ac938e004b5bc76de92be4f97509d3be30210b570"
+        },
+        "non-ascii-string": {
+          "out": "pin:5120b0dbdd5539f0",
+          "sha256": "cae7668c1cfee4a07f8c014768fa720404abb8cf1ba3a10a555b99162972e148"
+        },
+        "lone-surrogate": {
+          "out": "pin:8c0c59dd0d275aad",
+          "sha256": "96b366e74ee8024e08742074473caed9366966e9f5a1a0fff782e473d28fe0ed"
+        },
+        "escapes": {
+          "out": "pin:96af7ecfc7fc91ec",
+          "sha256": "73560e456fa04e842acdceb6983ce1b02e33bb938d93e0f4d89201b40ada176b"
+        },
+        "empty-object": {
+          "out": "pin:44136fa355b3678a",
+          "sha256": "8e35f4b011ada3954202597adf075bfcda63f24c80c8ceea20747e5d49c3bb18"
+        },
+        "empty-array": {
+          "out": "pin:4f53cda18c2baa0c",
+          "sha256": "b745c18ebd961bcd2bc28cf97a4ba37dc94d53d80cdcf62cb24f215d0b48e2b0"
+        },
+        "key-order-ascii": {
+          "out": "pin:e4ab0e98eb64f980",
+          "sha256": "c989c7e21987af33f15d8a4fce9ab5baa867491951bb1f2da121a63dc5c91651"
+        },
+        "key-order-utf16": {
+          "out": "pin:871954531859c757",
+          "sha256": "6be5a7ef5e12707f793943d9dbc08d9e1ab680df1107d0e2b730be9358453cdb"
+        },
+        "nested": {
+          "out": "pin:93020da93f56681a",
+          "sha256": "b6bca69d84723f7c3361a2387ab5b7763ce1a01e95ebf4db8268c6d9b8077f0d"
+        },
+        "undefined-member": {
+          "out": "pin:015abd7f5cc57a2d",
+          "sha256": "98f28440b812fe7a6cebe970e8828345e716366286fadd3e8a197303c8ea65a7"
+        },
+        "undefined-element": {
+          "out": "pin:1c23fa80cb2ff873",
+          "sha256": "b46b9471537c816cfff358ad024aa11c861ceb6a1f978cc8fc6b90792a1cc2fd"
+        },
+        "array-hole": {
+          "out": "pin:1c23fa80cb2ff873",
+          "sha256": "b46b9471537c816cfff358ad024aa11c861ceb6a1f978cc8fc6b90792a1cc2fd"
+        },
+        "top-level-undefined": {
+          "throws": true
+        },
+        "nan-member": {
+          "out": "pin:c6b8df5aba33a39c",
+          "sha256": "a618ccc1c10181e8129b62e2d70de2b831c5b8722b2e69b4e1a1acba6daec5b4"
+        },
+        "null-member": {
+          "out": "pin:c6b8df5aba33a39c",
+          "sha256": "a618ccc1c10181e8129b62e2d70de2b831c5b8722b2e69b4e1a1acba6daec5b4"
+        },
+        "date-member-2020": {
+          "out": "pin:6cb713b22a9cd8bb",
+          "sha256": "282a7bcfb72805ce9df12ed28ee80e0089126e3704abe51b52238b863d15b2bc"
+        },
+        "date-member-2030": {
+          "out": "pin:a7f6241d581f67fe",
+          "sha256": "1c2b36dea48f16b96ef10e6349e628dee546580c43a4559802badb8f9888e346"
+        },
+        "map-member": {
+          "out": "pin:e44545c9abc3455c",
+          "sha256": "868dd4c74f43752632009d4d2f8a7bb911ead99b1c4a33026bbbebfe308a7c54"
+        },
+        "tojson-member": {
+          "out": "pin:5d833e4b6ae3461f",
+          "sha256": "96d0fb477723308541f0b6b1981298b73a7ba832158ded9f9f9cd93d07c694e0"
+        },
+        "insertion-order": {
+          "out": "pin:d347334b81cc0a6a",
+          "sha256": "5302224b6771f0e2620da870441c49de267191fe08c52334d3c6e1cf06189f21"
+        }
+      }
+    }
+  },
+  "implementations": [
+    {
+      "id": "attestation.canonicalizeJson",
+      "source": "packages/attestation/src/agent-card-signing.ts",
+      "name": "canonicalizeJson",
+      "family": "rfc8785-jcs-v1",
+      "use": "JWS payloads signed and verified in the broker (agent cards, finalizer verdicts)"
+    },
+    {
+      "id": "offline-verify.canonicalizeJson",
+      "source": "scripts/lib/a2a-offline-verify.mjs",
+      "name": "canonicalizeJson",
+      "family": "rfc8785-jcs-v1-offline",
+      "use": "broker-independent offline verification of the same JWS payloads (merge gate)"
+    },
+    {
+      "id": "broker.value-guards.stableStringify",
+      "source": "packages/broker/src/core/value-guards.ts",
+      "name": "stableStringify",
+      "family": "legacy-stable-v1",
+      "use": "stableId evidence ids"
+    },
+    {
+      "id": "review-lifecycle.canonicalize",
+      "source": "packages/review-lifecycle/src/canonical-json.ts",
+      "name": "canonicalize",
+      "family": "legacy-stable-v1",
+      "use": "intentHash / diffHash for review lineage"
+    },
+    {
+      "id": "review-lifecycle.scorecard.canonicalJson",
+      "source": "packages/review-lifecycle/src/scorecard.ts",
+      "name": "canonicalJson",
+      "family": "legacy-stable-v1",
+      "use": "scorecard sha256 digests"
+    },
+    {
+      "id": "conformance-lib.canonicalize",
+      "source": "test/conformance/lib/canonical-json.mjs",
+      "name": "canonicalize",
+      "family": "legacy-stable-v1",
+      "use": "Phase-1 reference of intentHash, used by scripts/lib/review-lineage-client.mjs"
+    },
+    {
+      "id": "docker-runner.source-public-preflight.stableStringify",
+      "source": "packages/docker-runner/src/source-public-preflight.ts",
+      "name": "stableStringify",
+      "family": "legacy-stable-v1",
+      "use": "source public preflight sha256 digest"
+    },
+    {
+      "id": "broker.idempotency-gate.canonicalJsonString",
+      "source": "packages/broker/src/shared-state-idempotency-gate-v1.ts",
+      "name": "canonicalJsonString",
+      "family": "legacy-drop-undefined-v1",
+      "use": "idempotency payload fingerprint"
+    },
+    {
+      "id": "broker-scripts.migration-rehearsal-v1.canonicalJsonString",
+      "source": "packages/broker/scripts/migration-rehearsal-v1.mjs",
+      "name": "canonicalJsonString",
+      "family": "legacy-drop-undefined-v1",
+      "use": "Phase 5 migration rehearsal comparison (copy of the idempotency gate form)"
+    },
+    {
+      "id": "docker-runner.execution-proof.stableJsonStringify",
+      "source": "packages/docker-runner/src/execution-proof.ts",
+      "name": "stableJsonStringify",
+      "family": "legacy-drop-undefined-v1",
+      "use": "runner execution proof sha256 digest"
+    },
+    {
+      "id": "broker.terminal-brief-evidence.stableStringify",
+      "source": "packages/broker/src/github/terminal-brief-evidence.ts",
+      "name": "stableStringify",
+      "family": "legacy-sort-then-stringify-v1",
+      "use": "manifestSha256 and the manifest line in GitHub comment markers"
+    },
+    {
+      "id": "task-assign-entrypoint.stableJson",
+      "source": "scripts/lib/task-assign-entrypoint.mjs",
+      "name": "stableJson",
+      "family": "legacy-sort-then-stringify-v1",
+      "use": "assignment spec sha256 digest"
+    },
+    {
+      "id": "routing-corpus.canonicalJson",
+      "source": "scripts/lib/a2a-routing-corpus.mjs",
+      "name": "canonicalJson",
+      "family": "legacy-routing-corpus-v1",
+      "use": "routing corpus outcome and context grouping keys"
+    },
+    {
+      "id": "broker.task-attempt.canonicalTaskAttemptJson",
+      "source": "packages/broker/src/task-attempt/record.ts",
+      "name": "canonicalTaskAttemptJson",
+      "family": "task-attempt-strict-v1",
+      "use": "task attempt record canonical form"
+    },
+    {
+      "id": "broker.wave-plan-dag-v2.digest",
+      "source": "packages/broker/src/wave-plan-dag-v2/digest.ts",
+      "name": "canonicalizeWavePlanDagV2Json",
+      "family": "wave-plan-dag-v2-digest-v1",
+      "use": "wave-plan DAG v2 manifest digest (spec section 6)"
+    },
+    {
+      "id": "broker.wave-plan-dag-v2.record-store",
+      "source": "packages/broker/src/wave-plan-dag-v2/record-store.ts",
+      "name": "canonicalContentJson",
+      "family": "legacy-stable-v1",
+      "use": "record identity/content comparison key"
+    },
+    {
+      "id": "broker.dialectic-lite.stableId",
+      "source": "packages/broker/src/core/completion/a2a-dialectic-lite-finalizer.ts",
+      "name": "stableId",
+      "family": "unsorted-json-id-v1",
+      "use": "dialectic-lite finalizer idempotency key (prefix:sha256[0:16] of unsorted JSON.stringify)"
+    }
+  ],
+  "notCanonicalizers": [
+    {
+      "source": "packages/broker/src/core/value-guards.ts",
+      "name": "stableId",
+      "reason": "derived id: prefix + sha256 of stableStringify (legacy-stable-v1); the bytes are pinned through stableStringify"
+    },
+    {
+      "source": "packages/broker/src/core/transport/broker-conversation.ts",
+      "name": "canonicalConversationContentJson",
+      "reason": "fixed-shape wrapper JSON.stringify({ text }) of one string; no key ordering involved"
+    },
+    {
+      "source": "scripts/lib/task-assign-entrypoint.mjs",
+      "name": "canonicalize",
+      "reason": "returns a key-sorted object, serialized only by stableJson"
+    },
+    {
+      "source": "scripts/lib/broker-policy-deployment.mjs",
+      "name": "canonicalizeValue",
+      "reason": "key-sorted copy for a structural policy diff; never hashed or signed"
+    },
+    {
+      "source": "packages/broker/scripts/worker-model-policy.mjs",
+      "name": "canonicalizeWorkerModel",
+      "reason": "model identifier normalization, not JSON"
+    },
+    {
+      "source": "packages/broker/src/retrieval/web-retrieval-contract.mjs",
+      "name": "canonicalizeRetrievalHost",
+      "reason": "host name normalization, not JSON"
+    },
+    {
+      "source": "packages/broker/src/shared-state-storage-keyspace-v1.ts",
+      "name": "canonicalizeSharedStateKeyV1",
+      "reason": "shared-state key validation, not JSON serialization"
+    }
+  ]
+}

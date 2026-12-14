@@ -564,3 +564,7 @@ export function wavePlanDagV2RehearsalOutcomeEntry(
     rejectionReason: run.reason,
   };
 }
+
+// Exported under an alias only so the canonical JSON freeze check can pin its
+// bytes (#2628, docs/specs/canonical-json-contract/spec.md). Behavior unchanged.
+export { canonicalContentJson as wavePlanRecordContentJson };
