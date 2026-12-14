@@ -56,3 +56,25 @@ export function parseRfc3339Instant(value: unknown): number | undefined {
   date.setUTCHours(hour, minute, second, milliseconds);
   return date.getTime() - offsetMinutes * 60_000;
 }
+
+/**
+ * Key validity window at epoch-second granularity, as the A2A HTTP Signature
+ * verifier applies it (#2630): a key is usable from floor(notBefore) up to,
+ * but not including, floor(expiresAt). Returns why the key is unusable, or
+ * `undefined` when it is usable. A bound that is not a strict RFC 3339 instant
+ * fails closed instead of comparing against NaN.
+ */
+export function keyValidityWindowViolation(
+  notBefore: string | undefined,
+  expiresAt: string | undefined,
+  nowEpochSeconds: number,
+): "is not yet valid" | "has expired" | "validity window is not an RFC 3339 instant with offset" | undefined {
+  const notBeforeMs = notBefore === undefined ? undefined : parseRfc3339Instant(notBefore);
+  const expiresAtMs = expiresAt === undefined ? undefined : parseRfc3339Instant(expiresAt);
+  if ((notBefore !== undefined && notBeforeMs === undefined) || (expiresAt !== undefined && expiresAtMs === undefined)) {
+    return "validity window is not an RFC 3339 instant with offset";
+  }
+  if (notBeforeMs !== undefined && nowEpochSeconds < Math.floor(notBeforeMs / 1000)) return "is not yet valid";
+  if (expiresAtMs !== undefined && nowEpochSeconds >= Math.floor(expiresAtMs / 1000)) return "has expired";
+  return undefined;
+}

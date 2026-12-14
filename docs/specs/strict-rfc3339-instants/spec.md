@@ -59,10 +59,13 @@ change together.
 ### Out of scope
 
 - The A2A HTTP Signature key registry (`core/transport/request-security.ts`
-  `parseRegistryInstant`). It has the same pattern, but operator-held registries
-  live outside this repository and must be checked before tightening, because a
-  load failure there blocks worker authentication. Tracked as a follow-up on
-  #2630.
+  `parseRegistryInstant`) was left out of the first PR: operator-held registries
+  live outside this repository and had to be checked before tightening, because
+  a load failure there fails broker startup. **Done in the follow-up PR**: both
+  live registries were read (2026-12-14, read-only) and every lifecycle instant
+  was already RFC 3339 with an offset; the loader now uses the strict parser and
+  the per-request window check moved to `keyValidityWindowViolation` in
+  `a2a-attestation`, which fails closed on an unreadable bound.
 - Other `Date.parse` call sites (65 non-test files) that are not trust-path
   checks.
 

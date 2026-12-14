@@ -480,6 +480,12 @@ schema. A key registry JSON file contains one record per `keyid`:
 }
 ```
 
+`notBefore` and `expiresAt` must be RFC 3339 instants with an explicit offset
+(`Z` or `±hh:mm`), as above. Any other form — including an offset-less
+date-time such as `2026-06-01T00:00:00`, which `Date.parse` would read in the
+broker host's time zone — fails registry loading, and therefore broker startup
+(#2630). Check a registry before rolling out a broker that carries this rule.
+
 The registry is loaded from `A2A_HTTP_SIGNATURE_KEY_REGISTRY_FILE` at broker
 startup and not hot-reloaded (same limitation as edge secret rotation). Key
 rotation requires a broker restart — operators should plan maintenance windows.
