@@ -18,6 +18,7 @@ import type {
   TombstoneReason,
   WorkerRecord,
 } from "../types.js";
+import { commitMutation } from "../broker-mutation-commit.js";
 
 /**
  * Why a claimed/running task should be requeued, or null when it should not.
@@ -83,10 +84,6 @@ export interface StaleTaskRequeueContext {
   commitMutation?<T>(fn: () => T): T;
   /** #2499 slice 2 — see TaskTerminalContext.stageTerminalSpend (dead-letter rows). */
   stageTerminalSpend?(task: TaskRecord): void;
-}
-
-function commitMutation<T>(context: StaleTaskRequeueContext, fn: () => T): T {
-  return context.commitMutation ? context.commitMutation(fn) : fn();
 }
 
 export function requeueStaleTasks(

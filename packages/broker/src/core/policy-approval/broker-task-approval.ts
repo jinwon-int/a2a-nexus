@@ -26,6 +26,7 @@ import type {
   TaskApprovalTerminalRequest,
   TaskRecord,
 } from "../types.js";
+import { commitMutation } from "../broker-mutation-commit.js";
 
 export interface TaskApprovalContext {
   requireTask(id: string): TaskRecord;
@@ -44,10 +45,6 @@ export interface TaskApprovalContext {
   cancelTaskTree(task: TaskRecord, params: { actorId: string; reason?: string }): TaskRecord;
   /** Optional (#2077 step 1) — see TaskTerminalContext.commitMutation. */
   commitMutation?<T>(fn: () => T): T;
-}
-
-function commitMutation<T>(context: TaskApprovalContext, fn: () => T): T {
-  return context.commitMutation ? context.commitMutation(fn) : fn();
 }
 
 export function approveTask(taskId: string, request: TaskApprovalRequest, context: TaskApprovalContext): TaskRecord {
