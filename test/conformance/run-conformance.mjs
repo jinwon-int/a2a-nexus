@@ -24,6 +24,7 @@ export const SCHEMA_VERSION = 'a2a-nexus-conformance.v1';
 
 export const CHECKS = [
   'check-contract-fixtures.mjs',
+  'check-canonical-json-freeze.mjs',
   'check-terminal-evidence-ack-boundary.mjs',
   'check-platform-adapter-interface.mjs',
   'check-adapter-conformance-matrix.mjs',
@@ -60,6 +61,7 @@ export const CHECKS = [
 // module-level ensureBuilt probes become existsSync no-ops and can never race
 // two `npm run build -w` invocations into the same dist on a cold cache.
 const DIST_DEPENDENT_CHECKS = new Set([
+  'check-canonical-json-freeze.mjs',
   'check-trace-propagation.mjs',
   'check-three-component-e2e.mjs',
 ]);

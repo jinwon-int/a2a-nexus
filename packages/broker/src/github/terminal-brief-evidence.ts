@@ -570,3 +570,7 @@ function visitForUnsafePaths(value: unknown, found: Set<string>): void {
     visitForUnsafePaths(raw, found);
   }
 }
+
+// Exported under an alias only so the canonical JSON freeze check can pin its
+// bytes (#2628, docs/specs/canonical-json-contract/spec.md). Behavior unchanged.
+export { stableStringify as terminalBriefManifestStableStringify };

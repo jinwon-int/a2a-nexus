@@ -416,3 +416,7 @@ function safeText(value: string | undefined, maxLen: number): string | undefined
 function hasUnsafeContent(value: string): boolean {
   return /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|Authorization:\s*(?:Bearer|token)|\/root\/|\/home\/|\/tmp\/|\/var\/folders\/|token=|password=|secret=|api[_-]?key=)/i.test(value);
 }
+
+// Exported under an alias only so the canonical JSON freeze check can pin its
+// bytes (#2628, docs/specs/canonical-json-contract/spec.md). Behavior unchanged.
+export { stableStringify as sourcePublicPreflightStableStringify };
