@@ -146,6 +146,37 @@ test("loadFinalizerKeyring accepts the record form and validates lifecycle field
   );
 });
 
+test("loadFinalizerKeyring rejects lifecycle instants without an explicit offset or outside RFC 3339 (#2630)", () => {
+  const k = ed25519();
+  // Date.parse accepts all of these and reads them in the host time zone.
+  for (const notBefore of ["2026-07-01T00:00:00", "Jul 1 2026", "2026/07/01 00:00"]) {
+    assert.throws(() => loadFinalizerKeyring({ keys: { "finalizer:x:v1": { pem: k.pem, notBefore } } as never }), /RFC 3339/, notBefore);
+  }
+  assert.throws(() => loadFinalizerKeyring({ keys: { "finalizer:x:v1": { pem: k.pem, expiresAt: "2026-08-01T00:00:00" } } as never }), /RFC 3339/);
+  const loaded = loadFinalizerKeyring({ keys: { "finalizer:x:v1": { pem: k.pem, notBefore: "2026-07-01T09:00:00+09:00" } } });
+  assert.equal((loaded.keys["finalizer:x:v1"] as { notBefore: string }).notBefore, "2026-07-01T09:00:00+09:00");
+});
+
+test("a verdict producedAt without an explicit offset fails the validity window closed (#2630)", () => {
+  const k = ed25519();
+  const keyring: FinalizerKeyring = {
+    keys: { "finalizer:panel:v1": { pem: k.pem, notBefore: "2026-07-01T00:00:00.000Z", expiresAt: "2026-08-01T00:00:00.000Z" } },
+  };
+  const result = verifyFinalizerVerdictSignature(signedVerdict(k.privateKey, "2026-07-15T00:00:00"), keyring);
+  assert.equal(result.ok, false);
+  assert.match(result.reason ?? "", /producedAt/);
+});
+
+test("an unparseable window bound on a directly built keyring fails closed instead of passing (#2630)", () => {
+  const k = ed25519();
+  for (const record of [{ pem: k.pem, notBefore: "not-a-date" }, { pem: k.pem, expiresAt: "not-a-date" }]) {
+    const keyring = { keys: { "finalizer:panel:v1": record } } as FinalizerKeyring;
+    const result = verifyFinalizerVerdictSignature(signedVerdict(k.privateKey, "2026-07-15T00:00:00.000Z"), keyring);
+    assert.equal(result.ok, false, JSON.stringify(record));
+    assert.match(result.reason ?? "", /RFC 3339/);
+  }
+});
+
 test("a verdict whose protected header claims a different kid than finalizerKeyId fails", () => {
   const k = ed25519();
   const keyring: FinalizerKeyring = { keys: { "finalizer:panel:v1": k.pem } };

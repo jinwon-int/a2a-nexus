@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { verifyVerdict, VERDICT_SCHEMA, CANONICALIZATION } from "./verify-finalizer-verdict.mjs";
-import { canonicalizeJson } from "./lib/a2a-offline-verify.mjs";
+import { canonicalizeJson, parseRfc3339Instant } from "./lib/a2a-offline-verify.mjs";
 
 // #2386: remove every temp dir this file creates.
 const trackedTempDirs = [];
@@ -216,6 +216,41 @@ test("a validity window with no producedAt on the verdict fails closed", () => {
   const r = verifyVerdict(verdict, { keys: { "finalizer-1": { pem, expiresAt: "2026-08-01T00:00:00.000Z" } } });
   assert.equal(r.valid, false);
   assert.match(check(r, "finalizer-signature").detail, /producedAt/);
+});
+
+test("parseRfc3339Instant matches the vectors shared with the broker verifier (#2630)", () => {
+  const vectorsUrl = new URL("../packages/attestation/fixtures/rfc3339-instant/vectors.json", import.meta.url);
+  const { vectors } = JSON.parse(fs.readFileSync(vectorsUrl, "utf8"));
+  assert.ok(vectors.length >= 20, "vector file should not be truncated");
+  for (const vector of vectors) {
+    assert.equal(parseRfc3339Instant(vector.input) ?? null, vector.epochMs, `${JSON.stringify(vector.input)}: ${vector.note}`);
+  }
+  for (const value of [undefined, null, 0, {}]) assert.equal(parseRfc3339Instant(value), undefined);
+});
+
+test("an unparseable or offset-less keyring window bound fails closed instead of passing (#2630)", () => {
+  const ctx = makeCtx();
+  const pem = ctx.keyring.keys["finalizer-1"];
+  for (const record of [{ pem, notBefore: "not-a-date" }, { pem, expiresAt: "not-a-date" }, { pem, notBefore: "2026-07-01T00:00:00" }]) {
+    const r = verifyVerdict(buildVerdict(ctx), { keys: { "finalizer-1": record } });
+    assert.equal(r.valid, false, JSON.stringify(record));
+    assert.match(check(r, "finalizer-signature").detail, /RFC 3339/);
+  }
+});
+
+test("a producedAt or reference time without an explicit offset fails closed (#2630)", () => {
+  const ctx = makeCtx();
+  const pem = ctx.keyring.keys["finalizer-1"];
+  const offsetLess = buildVerdict(ctx, { producedAt: "2026-07-06T00:00:00" });
+  const windowed = verifyVerdict(offsetLess, { keys: { "finalizer-1": { pem, notBefore: "2026-07-01T00:00:00.000Z" } } });
+  assert.equal(windowed.valid, false);
+  assert.match(check(windowed, "finalizer-signature").detail, /producedAt/);
+  const fresh = verifyVerdict(offsetLess, ctx.keyring, { maxAgeSeconds: 24 * 60 * 60, now: "2026-07-06T12:00:00.000Z" });
+  assert.equal(fresh.valid, false);
+  assert.match(check(fresh, "verdict-freshness").detail, /producedAt/);
+  const localNow = verifyVerdict(buildVerdict(ctx), ctx.keyring, { maxAgeSeconds: 24 * 60 * 60, now: "2026-07-06 12:00" });
+  assert.equal(localNow.valid, false);
+  assert.match(check(localNow, "verdict-freshness").detail, /reference time/);
 });
 
 test("a signed verdict without the assurance invariant is still RED", () => {

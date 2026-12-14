@@ -4,6 +4,8 @@
 
 import { createHash } from "node:crypto";
 
+import { parseRfc3339Instant } from "a2a-attestation";
+
 /** Narrow an unknown value to a plain (non-array) object record. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -74,19 +76,21 @@ export function stableId(prefix: string, value: unknown): string {
  * `approvedAtValid`: both timestamps parse and the approval is not later than
  * the packet's `generatedAt`. `approvalNotExpired`: no expiry means never
  * expired; otherwise the expiry parses and lies strictly after `generatedAt`.
- * Unparseable input fails closed in both.
+ * Unparseable input fails closed in both. "Parse" means a strict RFC 3339
+ * instant with an explicit offset (#2630): `Date.parse` would read an
+ * offset-less value in the host time zone and accept non-RFC-3339 forms.
  */
 export function approvedAtValid(approvedAt: string | undefined, generatedAt: string): boolean {
-  const approved = Date.parse(approvedAt ?? "");
-  const generated = Date.parse(generatedAt);
-  return Number.isFinite(approved) && Number.isFinite(generated) && approved <= generated;
+  const approved = parseRfc3339Instant(approvedAt);
+  const generated = parseRfc3339Instant(generatedAt);
+  return approved !== undefined && generated !== undefined && approved <= generated;
 }
 
 export function approvalNotExpired(expiresAt: string | undefined, generatedAt: string): boolean {
   if (!expiresAt) return true;
-  const expiry = Date.parse(expiresAt);
-  const generated = Date.parse(generatedAt);
-  return Number.isFinite(expiry) && Number.isFinite(generated) && expiry > generated;
+  const expiry = parseRfc3339Instant(expiresAt);
+  const generated = parseRfc3339Instant(generatedAt);
+  return expiry !== undefined && generated !== undefined && expiry > generated;
 }
 
 /** Every `required` entry appears in `supplied` (entries trimmed); empty/absent `supplied` never covers. */

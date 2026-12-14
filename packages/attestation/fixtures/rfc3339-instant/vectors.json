@@ -1,0 +1,146 @@
+{
+  "schema": "a2a.rfc3339-instant-vectors.v1",
+  "description": "Shared vectors for the strict RFC 3339 instant parser (#2630). Both packages/attestation (parseRfc3339Instant) and scripts/lib/a2a-offline-verify.mjs (parseRfc3339Instant) must return epochMs for every vector, or null when the input must be rejected. Expected epochMs values come from Date.parse of the equivalent ...Z form, which ECMAScript defines without host time-zone dependence.",
+  "vectors": [
+    {
+      "input": "2026-12-14T00:00:00Z",
+      "epochMs": 1797206400000,
+      "note": "UTC designator"
+    },
+    {
+      "input": "2026-12-14T00:00:00.000Z",
+      "epochMs": 1797206400000,
+      "note": "Date.prototype.toISOString form"
+    },
+    {
+      "input": "2026-12-14T09:00:00+09:00",
+      "epochMs": 1797206400000,
+      "note": "positive offset"
+    },
+    {
+      "input": "2026-12-13T19:00:00-05:00",
+      "epochMs": 1797206400000,
+      "note": "negative offset"
+    },
+    {
+      "input": "2026-12-14T00:00:00-00:00",
+      "epochMs": 1797206400000,
+      "note": "RFC 3339 4.3 unknown-local-offset form is UTC"
+    },
+    {
+      "input": "2026-12-14T00:00:00.123456789Z",
+      "epochMs": 1797206400123,
+      "note": "sub-millisecond digits are truncated"
+    },
+    {
+      "input": "2026-12-14t00:00:00z",
+      "epochMs": 1797206400000,
+      "note": "RFC 3339 5.6 allows lower-case t and z"
+    },
+    {
+      "input": "2024-02-29T12:00:00Z",
+      "epochMs": 1709208000000,
+      "note": "leap day"
+    },
+    {
+      "input": "0001-01-01T00:00:00Z",
+      "epochMs": -62135596800000,
+      "note": "year below 100 is not shifted to 19xx"
+    },
+    {
+      "input": "2026-12-14T23:59:59.999+00:00",
+      "epochMs": 1797292799999,
+      "note": "last millisecond of the day"
+    },
+    {
+      "input": "2026-12-14T00:00:00",
+      "epochMs": null,
+      "note": "no offset: Date.parse reads it as host-local time"
+    },
+    {
+      "input": "2026-12-14",
+      "epochMs": null,
+      "note": "date only"
+    },
+    {
+      "input": "Dec 14 2026",
+      "epochMs": null,
+      "note": "not RFC 3339 (Date.parse accepts it, host-local)"
+    },
+    {
+      "input": "2026/12/14 00:00",
+      "epochMs": null,
+      "note": "not RFC 3339 (Date.parse accepts it, host-local)"
+    },
+    {
+      "input": "Mon, 14 Dec 2026 00:00:00 GMT",
+      "epochMs": null,
+      "note": "RFC 7231 date, not RFC 3339"
+    },
+    {
+      "input": "2026-02-30T00:00:00Z",
+      "epochMs": null,
+      "note": "day out of range for month"
+    },
+    {
+      "input": "2025-02-29T00:00:00Z",
+      "epochMs": null,
+      "note": "February 29 in a non-leap year"
+    },
+    {
+      "input": "2026-13-01T00:00:00Z",
+      "epochMs": null,
+      "note": "month 13"
+    },
+    {
+      "input": "2026-12-14T24:00:00Z",
+      "epochMs": null,
+      "note": "hour 24"
+    },
+    {
+      "input": "2026-12-14T23:59:60Z",
+      "epochMs": null,
+      "note": "leap second: not representable as a JavaScript epoch, rejected"
+    },
+    {
+      "input": "2026-12-14T00:00:00+24:00",
+      "epochMs": null,
+      "note": "offset hour 24"
+    },
+    {
+      "input": "2026-12-14T00:00:00+0900",
+      "epochMs": null,
+      "note": "offset without colon"
+    },
+    {
+      "input": "2026-12-14 00:00:00Z",
+      "epochMs": null,
+      "note": "space separator"
+    },
+    {
+      "input": " 2026-12-14T00:00:00Z",
+      "epochMs": null,
+      "note": "leading whitespace"
+    },
+    {
+      "input": "+002026-12-14T00:00:00Z",
+      "epochMs": null,
+      "note": "expanded year"
+    },
+    {
+      "input": "2026-12-14T00:00Z",
+      "epochMs": null,
+      "note": "missing seconds"
+    },
+    {
+      "input": "2026-12-14T00:00:00.Z",
+      "epochMs": null,
+      "note": "empty fraction"
+    },
+    {
+      "input": "",
+      "epochMs": null,
+      "note": "empty string"
+    }
+  ]
+}

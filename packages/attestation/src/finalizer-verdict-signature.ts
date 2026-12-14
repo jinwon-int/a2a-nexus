@@ -21,6 +21,7 @@ import { readFileSync } from "node:fs";
 
 import { canonicalizeJson } from "./agent-card-signing.js";
 import { cachedPublicKey } from "./key-object-cache.js";
+import { parseRfc3339Instant } from "./rfc3339-instant.js";
 import { isRecord } from "./value-guards.js";
 
 const FINALIZER_ROLE_PREFIX = "finalizer:";
@@ -85,15 +86,22 @@ export function verifyFinalizerVerdictSignature(verdict: unknown, keyring: Final
     return { ok: false, reason: `finalizerKeyId '${finalizerKeyId}' is revoked` };
   }
   if (record.notBefore !== undefined || record.expiresAt !== undefined) {
-    const producedAt = verdict["producedAt"];
-    const producedMs = typeof producedAt === "string" ? Date.parse(producedAt) : NaN;
-    if (!Number.isFinite(producedMs)) {
-      return { ok: false, reason: `verdict has no valid producedAt to check against key '${finalizerKeyId}' validity window (fail-closed)` };
+    // Strict RFC 3339 with an explicit offset (#2630): a host-local or
+    // unparseable instant must not decide the window (a NaN bound compares
+    // false and would otherwise pass).
+    const producedMs = parseRfc3339Instant(verdict["producedAt"]);
+    if (producedMs === undefined) {
+      return { ok: false, reason: `verdict has no valid producedAt (RFC 3339 instant with offset) to check against key '${finalizerKeyId}' validity window (fail-closed)` };
     }
-    if (record.notBefore !== undefined && producedMs < Date.parse(record.notBefore)) {
+    const notBeforeMs = record.notBefore === undefined ? undefined : parseRfc3339Instant(record.notBefore);
+    const expiresAtMs = record.expiresAt === undefined ? undefined : parseRfc3339Instant(record.expiresAt);
+    if ((record.notBefore !== undefined && notBeforeMs === undefined) || (record.expiresAt !== undefined && expiresAtMs === undefined)) {
+      return { ok: false, reason: `key '${finalizerKeyId}' validity window is not an RFC 3339 instant with offset (fail-closed)` };
+    }
+    if (notBeforeMs !== undefined && producedMs < notBeforeMs) {
       return { ok: false, reason: `verdict producedAt is before key '${finalizerKeyId}' notBefore (outside validity window)` };
     }
-    if (record.expiresAt !== undefined && producedMs > Date.parse(record.expiresAt)) {
+    if (expiresAtMs !== undefined && producedMs > expiresAtMs) {
       return { ok: false, reason: `verdict producedAt is after key '${finalizerKeyId}' expiresAt (outside validity window)` };
     }
   }
@@ -161,8 +169,10 @@ function checkProtectedHeader(protectedHeader: string, finalizerKeyId: string): 
 
 function validateInstant(value: unknown, field: string, keyId: string): string | undefined {
   if (value === undefined) return undefined;
-  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) {
-    throw new Error(`finalizer keyring entry '${keyId}' ${field} must be an ISO-8601 instant`);
+  if (typeof value !== "string" || parseRfc3339Instant(value) === undefined) {
+    throw new Error(
+      `finalizer keyring entry '${keyId}' ${field} must be an RFC 3339 instant with an explicit offset (e.g. 2026-07-01T00:00:00Z)`,
+    );
   }
   return value;
 }
@@ -192,7 +202,9 @@ export function loadFinalizerKeyring(value: unknown): FinalizerKeyring {
     }
     const notBefore = validateInstant(record["notBefore"], "notBefore", keyId);
     const expiresAt = validateInstant(record["expiresAt"], "expiresAt", keyId);
-    if (notBefore !== undefined && expiresAt !== undefined && Date.parse(notBefore) >= Date.parse(expiresAt)) {
+    const notBeforeMs = parseRfc3339Instant(notBefore);
+    const expiresAtMs = parseRfc3339Instant(expiresAt);
+    if (notBeforeMs !== undefined && expiresAtMs !== undefined && notBeforeMs >= expiresAtMs) {
       throw new Error(`finalizer keyring entry '${keyId}' notBefore must be earlier than expiresAt`);
     }
     // Resolve the KeyObject once here; an unparseable PEM stays unresolved so

@@ -41,6 +41,48 @@ export function sha256Prefix(text) {
   return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
 }
 
+/**
+ * Strict RFC 3339 instant — mirrors packages/attestation/src/rfc3339-instant.ts
+ * (#2630). Returns epoch ms only for `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±hh:mm)`
+ * and never consults the host time zone (Date.parse reads an offset-less
+ * date-time as host-local and accepts non-RFC-3339 forms). Both copies must pass
+ * packages/attestation/fixtures/rfc3339-instant/vectors.json.
+ */
+const RFC3339_INSTANT = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([Zz])|([+-])(\d{2}):(\d{2}))$/;
+
+function daysInMonth(year, month) {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month, 0);
+  return date.getUTCDate();
+}
+
+export function parseRfc3339Instant(value) {
+  if (typeof value !== "string") return undefined;
+  const match = RFC3339_INSTANT.exec(value);
+  if (!match) return undefined;
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText, fraction, utc, sign, offsetHourText, offsetMinuteText] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) return undefined;
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+  let offsetMinutes = 0;
+  if (!utc) {
+    const offsetHour = Number(offsetHourText);
+    const offsetMinute = Number(offsetMinuteText);
+    if (offsetHour > 23 || offsetMinute > 59) return undefined;
+    offsetMinutes = (sign === "-" ? -1 : 1) * (offsetHour * 60 + offsetMinute);
+  }
+  const milliseconds = fraction === undefined ? 0 : Number(fraction.slice(0, 3).padEnd(3, "0"));
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, milliseconds);
+  return date.getTime() - offsetMinutes * 60_000;
+}
+
 function base64url(input) {
   return Buffer.from(input).toString("base64url");
 }

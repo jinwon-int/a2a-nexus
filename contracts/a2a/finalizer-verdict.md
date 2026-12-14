@@ -73,7 +73,7 @@ verdicts only. Marketing or downstream consumers MUST NOT apply it to
     "disclaimer": "Attests an independent GO on this exact artifact; does not certify correctness."
   },
   "finalizerKeyId": "…",
-  "producedAt": "ISO-8601",
+  "producedAt": "RFC 3339 instant with offset, e.g. 2026-07-06T00:00:00.000Z",
   "sig": { "protected": "…", "signature": "…" }      // JWS over JCS(verdict sans sig)
 }
 ```
@@ -207,6 +207,12 @@ operator still triggers the run and authors the judgment content.
   verifier / merge gate (`verify-finalizer-verdict.mjs`) accepts the SAME record
   format**, so a single keyring file serves both the broker and the repo merge
   gate (no bare-PEM-only fork). Both apply identical revocation + window checks.
+  **Timestamps** (`producedAt`, `notBefore`, `expiresAt`, and the max-age
+  reference time) must be RFC 3339 instants with an explicit offset (`Z` or
+  `±hh:mm`); both verifiers parse them with the same strict parser and fail
+  closed on anything else, including offset-less date-times that `Date.parse`
+  would read in the host time zone (#2630,
+  [spec](../../docs/specs/strict-rfc3339-instants/spec.md)).
 - **Auto-derived producing worker keys** (landed, #1383 V-c A2): the gate's
   `--result <report.json>` reads the producing worker key id from the analysis
   result/report's signed `result.provenance.workerKeyId` (`deriveProducingWorkerKeyIds`),
