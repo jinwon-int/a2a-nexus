@@ -195,6 +195,8 @@ export const CORE_PATH_CONSUMERS = {
   // Coverage floors keyed by compiled path (data).
   'scripts/check-promotion-capstone-conformance.mjs': ['dist/core/evidence-retrieval/release-evidence.js'],
   'packages/broker/scripts/coverage-baseline-report.mjs': ['dist/core/evidence-retrieval/release-evidence.js', 'dist/core/evidence-retrieval/release-evidence.test.js'],
+  // Worker-artifact import exceptions (#2653): names release-gate.mjs's in-container store import (data).
+  'packages/broker/scripts/lib/handler-compat-files.mjs': ['dist/core/store/store.js'],
 };
 
 const CORE_PATH_REFERENCE = /(?:packages\/broker\/)?((?:dist|src)\/core\/[\w.-]+(?:\/[\w.-]+)*\.m?js)\b/g;

@@ -211,6 +211,8 @@ export const ARTIFACT_REPO_ONLY_IMPORTS = Object.freeze([
     reason: 'repo-side operator CLI: verifies the exported bundle with the repo-root analysis report verifier; no worker runtime path imports it',
   },
   {
+    // The core path below is inventoried in CORE_PATH_CONSUMERS
+    // (scripts/check-dist-import-resolution.mjs), so a core move flags it.
     file: 'release-gate.mjs',
     specifier: './dist/core/store/store.js',
     reason: 'not an import of release-gate.mjs: the line is inside a code string run with node -e in the broker container, where ./dist is the broker build; the text scan counts it',

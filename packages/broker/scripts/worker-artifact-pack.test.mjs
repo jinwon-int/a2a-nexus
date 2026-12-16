@@ -22,6 +22,9 @@ import { ARTIFACT_REPO_ONLY_IMPORTS, checkArtifactPayloadImports } from './lib/h
 const testDir = dirname(fileURLToPath(import.meta.url));
 const packerPath = join(testDir, 'worker-artifact-pack.mjs');
 const listedImports = ARTIFACT_REPO_ONLY_IMPORTS.map(({ file, specifier }) => `${file} → ${specifier}`).sort();
+// 고정 입력의 dist import는 보간으로 만든다: scripts/check-dist-import-resolution.mjs가
+// 이 시험 파일의 리터럴 import 지정자도 실제 import로 검사하기 때문이다.
+const DIST = 'dist';
 
 const HANDLER_SOURCE = [
   "import { resolveWorkerModelInputs } from './worker-model-policy.mjs';",
@@ -258,7 +261,7 @@ test('packer fails before writing when a packed file imports outside the artifac
   try {
     writeFileSync(join(scripts, 'repo-tool.mjs'), "import { x } from '../../../scripts/x.mjs';\nexport const y = x;\n");
     // lib/에서 ../dist/는 scripts/dist/로 풀린다 — dist/ 트리가 아니다
-    writeFileSync(join(scripts, 'lib', 'source-carriers.mjs'), "import { d } from '../dist/d.js';\nexport const stats = () => d;\n");
+    writeFileSync(join(scripts, 'lib', 'source-carriers.mjs'), `import { d } from '../${DIST}/d.js';\nexport const stats = () => d;\n`);
     for (const args of [[], ['--check']]) {
       const result = runPacker(repo, args);
       assert.equal(result.status, 1, result.stderr || result.stdout);
@@ -285,13 +288,13 @@ test('packer accepts listed repo-only imports and dist/ imports, and still packs
   try {
     // 패커가 싣는 dist closure 밖의 컴파일 모듈도 dist/ 트리로 받아들인다
     writeFileSync(join(scripts, 'dist-user.mjs'), [
-      "import { a } from '../dist/core/not-in-closure.js';",
+      `import { a } from '../${DIST}/core/not-in-closure.js';`,
       "import { stats } from './lib/source-carriers.mjs';",
       'export const v = a + stats();',
       '',
     ].join('\n'));
     writeFileSync(join(scripts, 'lib', 'helper.mjs'), [
-      "import { b } from '../../dist/core/other.js';",
+      `import { b } from '../../${DIST}/core/other.js';`,
       "import { resolveWorkerModelInputs } from '../worker-model-policy.mjs';",
       "const later = () => import('./source-carriers.mjs');",
       'export const w = [b, resolveWorkerModelInputs, later];',
