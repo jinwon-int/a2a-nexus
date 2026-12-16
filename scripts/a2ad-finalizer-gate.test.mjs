@@ -309,6 +309,9 @@ function quotingOutput(extra = {}) {
     }),
     summary: 'Reviewed the Payload JSON must be an object path.',
     analysisSummary: 'not valid JSON handling reviewed',
+    evidenceRefs: ['file.ts:1', 'fixture line: "not valid JSON"'],
+    verdict: 'fail: JSON must be an object',
+    lens: 'test-adequacy of the candidate was not valid JSON path',
     recoverySource: 'direct_stdout',
     ...extra,
   };
@@ -335,7 +338,8 @@ test('#2648: a completion-marked parsed lane that quotes invalid-JSON phrases in
 test('#2648: an unmarked lane quoting bridge failure phrases only in model-written fields stays substantive', () => {
   const quoting = lane('t2', 'succeeded', { top: { output: quotingOutput({
     verdictRaw: 'not valid JSON',
-    structured: { keyResults: ['JSON must be an object'] },
+    headSha: 'quoted: not valid JSON',
+    structured: { keyResults: ['JSON must be an object'], lens: 'not valid JSON' },
     reviewLineage: { note: 'openclaw_analysis_failed is quoted from the diff' },
     blockerFindings: ['analysis_bridge_invalid_json is asserted by the test'],
     nonBlockingFindings: ['fixture says without PR/Done/Block evidence'],
@@ -348,10 +352,49 @@ test('#2648: the analysis_json_parsed marker keeps a quoting task message from r
   const output = { ...analysisOutput(['The gate regex fires on quoted text; the fix scopes it to bridge fields.']) };
   const withCompletion = (completion) => lane('t-m', 'succeeded', { top: { message, output: { ...output, ...(completion ? { completion } : {}) } } });
   assert.equal(classifyLaneEvidence(withCompletion({ marked: true, reason: 'analysis_json_parsed' })).evidenceClass, 'substantive');
+  const quotingIntent = lane('t-i', 'succeeded', { top: {
+    intent: 'analyze: not valid JSON',
+    output: { ...output, completion: { marked: true, reason: 'analysis_json_parsed' } },
+  } });
+  assert.equal(classifyLaneEvidence(quotingIntent).evidenceClass, 'substantive');
   // The marker, not a message exclusion, clears it: the task message is still
   // scanned for legacy lanes, and prose recovery is not a strict-JSON parse.
   assert.equal(classifyLaneEvidence(withCompletion(null)).evidenceClass, 'analysis_bridge_invalid_json');
   assert.equal(classifyLaneEvidence(withCompletion({ marked: true, reason: 'prose_recovered' })).evidenceClass, 'analysis_bridge_invalid_json');
+});
+
+test('#2648: under the marker, failure signals in error or bridge-written output fields still classify as invalid JSON', () => {
+  // A parsed, marked lane whose record still carries a bridge failure (for
+  // example an earlier attempt's error left on a retried task).
+  const marked = { ...analysisOutput(['A task-specific finding about the parser fix.']), completion: { marked: true, reason: 'analysis_json_parsed' } };
+  const inError = lane('t-e', 'succeeded', { top: {
+    output: marked,
+    error: { code: 'openclaw_analysis_failed', message: 'Claude output candidate was not valid JSON' },
+  } });
+  assert.equal(classifyLaneEvidence(inError).evidenceClass, 'analysis_bridge_invalid_json');
+  const inBridgeStatus = lane('t-b', 'succeeded', { top: { output: { ...marked, bridgeStatus: 'analysis_bridge_invalid_json' } } });
+  assert.equal(classifyLaneEvidence(inBridgeStatus).evidenceClass, 'analysis_bridge_invalid_json');
+});
+
+test('#2648: contradictory completion markers (output marked, error marked=false) get no marker exemption', () => {
+  const message = 'Review the "not valid JSON" handling.';
+  const output = { ...analysisOutput(['A task-specific finding about the parser fix.']), completion: { marked: true, reason: 'analysis_json_parsed' } };
+  const consistent = lane('t-c1', 'succeeded', { top: { message, output } });
+  assert.equal(classifyLaneEvidence(consistent).evidenceClass, 'substantive');
+  // laneCompletion reads output.completion first and reports 'marked', but the
+  // handler stamp says the lane did not complete: the task message is scanned again.
+  const contradictory = lane('t-c2', 'succeeded', { top: {
+    message,
+    output,
+    error: { code: 'handler_exit_nonzero', details: { completion: { marked: false, reason: 'analysis_blocked' } } },
+  } });
+  assert.equal(classifyLaneEvidence(contradictory).evidenceClass, 'analysis_bridge_invalid_json');
+});
+
+test('#2648: the evidence-contract branch has no completion-marker exemption', () => {
+  const output = { ...analysisOutput(['A task-specific finding about the patch lane.']), completion: { marked: true, reason: 'analysis_json_parsed' } };
+  const quotingMessage = lane('t-x', 'succeeded', { top: { message: 'Re-check the docker_runner_failed handling.', output } });
+  assert.equal(classifyLaneEvidence(quotingMessage).evidenceClass, 'evidence_contract_failure');
 });
 
 test('#2648: bridge-written failure text still classifies when the model-written fields are clean', () => {
