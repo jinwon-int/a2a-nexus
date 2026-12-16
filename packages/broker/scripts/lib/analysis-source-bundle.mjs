@@ -9,8 +9,13 @@
  * Both the danso and the piri bridge import this module (piri since #2621,
  * which removed its private copy); analysis-source-bundle.test.mjs pins the
  * observable behavior with fixture snapshots recorded from that former piri
- * copy. A change to this module changes the danso bridge, the piri bridge and
- * the task handler (which imports ENV_WARNING_LINE_RE) together.
+ * copy. The hermes bridge imports the payload/repo/path helpers (safeText,
+ * parseJsonObject, extractBalancedJson, extractPayload, parseRepoMap, toArray,
+ * collectRepos, collectPathValues, isSafeRelativePath, insideRoot, walkTree,
+ * resolveRepoRoot, defaultAnalysisPaths) since #2621 P4a, but keeps its own
+ * collectSourceBundle, readTextFile and prompt view. A change to this module
+ * changes the danso bridge, the piri bridge, those hermes helpers and the task
+ * handler (which imports ENV_WARNING_LINE_RE) together.
  */
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -169,7 +174,7 @@ export function payloadFromStructuredEnv(env = process.env) {
 	return parseJsonObject(readFileSync(path, "utf8"), "A2A_ANALYSIS_PAYLOAD_FILE");
 }
 
-function parseRepoMap(env, prefix) {
+export function parseRepoMap(env, prefix) {
 	const raw = safeText(env.A2A_ANALYSIS_REPO_MAP_JSON || env[`${prefix}_REPO_MAP_JSON`], "");
 	const map = new Map();
 	if (raw) {
@@ -183,7 +188,7 @@ function parseRepoMap(env, prefix) {
 	return map;
 }
 
-function toArray(value) {
+export function toArray(value) {
 	if (Array.isArray(value)) return value;
 	if (typeof value === "string" && value.trim()) return [value];
 	return [];
@@ -201,7 +206,7 @@ function repoFromEvidenceRef(ref) {
 	return "";
 }
 
-function collectRepos(payload) {
+export function collectRepos(payload) {
 	const repos = [];
 	for (const value of toArray(payload.repo)) repos.push({ name: value });
 	for (const value of toArray(payload.repository)) repos.push({ name: value });
@@ -216,7 +221,7 @@ function collectRepos(payload) {
 	return repos.filter((item, index, arr) => item.name && arr.findIndex((other) => other.name === item.name) === index);
 }
 
-function collectPathValues(source) {
+export function collectPathValues(source) {
 	const keys = [
 		"path", "paths", "file", "files", "sourcePath", "sourcePaths", "analysisPath", "analysisPaths",
 		"targetPath", "targetPaths", "targetFile", "targetFiles", "evidencePath", "evidencePaths",
@@ -235,7 +240,7 @@ function collectPathValues(source) {
 	return paths;
 }
 
-function isSafeRelativePath(candidate) {
+export function isSafeRelativePath(candidate) {
 	if (!candidate || typeof candidate !== "string") return false;
 	if (candidate.includes("\0")) return false;
 	if (isAbsolute(candidate)) return false;
@@ -243,7 +248,7 @@ function isSafeRelativePath(candidate) {
 	return !normalized.split("/").some((part) => part === "..") && normalized !== ".";
 }
 
-function insideRoot(root, candidate) {
+export function insideRoot(root, candidate) {
 	const rel = relative(root, candidate);
 	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
@@ -256,7 +261,7 @@ function readTextFile(path, maxBytes) {
 	return { content, truncated, bytes: buffer.length };
 }
 
-function walkTree(root, maxEntries) {
+export function walkTree(root, maxEntries) {
 	const out = [];
 	const ignored = new Set([".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".pytest_cache"]);
 	function walk(dir, prefix = "") {
@@ -279,7 +284,7 @@ function walkTree(root, maxEntries) {
 	return out;
 }
 
-function resolveRepoRoot(repoName, repoMap) {
+export function resolveRepoRoot(repoName, repoMap) {
 	if (repoMap.has(repoName)) return repoMap.get(repoName);
 	if (repoMap.has(`github.com/${repoName}`)) return repoMap.get(`github.com/${repoName}`);
 	if (repoMap.has("__default__")) return repoMap.get("__default__");
@@ -288,7 +293,7 @@ function resolveRepoRoot(repoName, repoMap) {
 	return "";
 }
 
-function defaultAnalysisPaths(payload) {
+export function defaultAnalysisPaths(payload) {
 	const issues = toArray(payload.issues).map((issue) => String(issue));
 	const assignment = safeText(payload.assignment, "");
 	const evidenceRefs = toArray(payload.evidenceRefs).map((ref) => String(ref));

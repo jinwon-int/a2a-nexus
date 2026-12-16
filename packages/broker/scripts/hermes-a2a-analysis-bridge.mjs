@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { analysisCompletionMarker, buildAnalysisHarness } from "./lib/analysis-harness-fingerprint.mjs";
@@ -16,7 +16,27 @@ import {
 } from "./lib/source-carriers.mjs";
 import { payloadWithRetrievalSnapshotSourceCarriers } from "./lib/retrieval-snapshot-carriers.mjs";
 // #2303 item 5: content-free prompt/source byte counters for the telemetry.
-import { formatEnvWarningLine, promptViewTelemetry } from "./lib/analysis-source-bundle.mjs";
+// #2621 P4a: the payload/repo/path helpers below had the same bodies as the
+// lib's (indentation and comments aside), so they are imported. The bounded
+// readTextFile, source-carrier normalization, collectSourceBundle, prompt view
+// and positiveIntegerEnv differ from the lib and stay in this file.
+import {
+  collectPathValues,
+  collectRepos,
+  defaultAnalysisPaths,
+  extractBalancedJson,
+  extractPayload,
+  formatEnvWarningLine,
+  insideRoot,
+  isSafeRelativePath,
+  parseJsonObject,
+  parseRepoMap,
+  promptViewTelemetry,
+  resolveRepoRoot,
+  safeText,
+  toArray,
+  walkTree,
+} from "./lib/analysis-source-bundle.mjs";
 import { byteBudget, readUtf8FilePrefix, sliceUtf8AtBoundary, truncateUtf16Safe, truncateUtf8ToBytesSafe } from "./lib/utf8-byte-budget.mjs";
 
 const BRIDGE_FILE = fileURLToPath(import.meta.url);
@@ -44,10 +64,6 @@ function die(message, code = 1) {
   process.exit(code);
 }
 
-function safeText(value, fallback = "") {
-  return typeof value === "string" && value.trim() ? value.trim() : fallback;
-}
-
 function parseArgs(argv) {
   const args = argv.slice(2);
   const subcommand = args.shift();
@@ -69,18 +85,6 @@ function parseArgs(argv) {
   return flags;
 }
 
-function parseJsonObject(text, label = "JSON") {
-  try {
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`${label} must be an object`);
-    }
-    return parsed;
-  } catch (error) {
-    throw new Error(`invalid ${label}: ${error.message}`);
-  }
-}
-
 function readJsonObjectFile(path, label) {
   const filePath = safeText(path, "");
   if (!filePath) return null;
@@ -91,213 +95,10 @@ function payloadFromStructuredEnv(env = process.env) {
   return readJsonObjectFile(env.A2A_ANALYSIS_PAYLOAD_FILE, "A2A_ANALYSIS_PAYLOAD_FILE");
 }
 
-function extractBalancedJson(text, startIndex) {
-  const first = text.slice(startIndex).search(/[\[{]/);
-  if (first < 0) return "";
-  const absoluteStart = startIndex + first;
-  const opener = text[absoluteStart];
-  const closer = opener === "{" ? "}" : "]";
-  let depth = 0;
-  let inString = false;
-  let escape = false;
-  for (let i = absoluteStart; i < text.length; i += 1) {
-    const char = text[i];
-    if (escape) {
-      escape = false;
-      continue;
-    }
-    if (char === "\\") {
-      escape = true;
-      continue;
-    }
-    if (char === '"') {
-      inString = !inString;
-      continue;
-    }
-    if (inString) continue;
-    if (char === opener) depth += 1;
-    if (char === closer) {
-      depth -= 1;
-      if (depth === 0) return text.slice(absoluteStart, i + 1);
-    }
-  }
-  return "";
-}
-
-function extractPayload(message) {
-  const marker = /Payload JSON\s*:/i.exec(message);
-  if (!marker) return {};
-  const jsonText = extractBalancedJson(message, marker.index + marker[0].length);
-  if (!jsonText) return {};
-  try {
-    return parseJsonObject(jsonText, "Payload JSON");
-  } catch (error) {
-    throw new Error(`could not parse task Payload JSON: ${error.message}`);
-  }
-}
-
-function parseRepoMap(env) {
-  const raw = safeText(env.A2A_ANALYSIS_REPO_MAP_JSON || env.A2A_HERMES_ANALYSIS_REPO_MAP_JSON, "");
-  const map = new Map();
-  if (raw) {
-    const parsed = parseJsonObject(raw, "A2A_ANALYSIS_REPO_MAP_JSON");
-    for (const [repo, path] of Object.entries(parsed)) {
-      if (typeof path === "string" && path.trim()) map.set(repo, resolve(path));
-    }
-  }
-  const defaultRoot = safeText(env.A2A_ANALYSIS_REPO_ROOT || env.A2A_HERMES_ANALYSIS_REPO_ROOT, "");
-  if (defaultRoot) map.set("__default__", resolve(defaultRoot));
-  return map;
-}
-
-function toArray(value) {
-  if (Array.isArray(value)) return value;
-  if (typeof value === "string" && value.trim()) return [value];
-  return [];
-}
-
-function collectRepos(payload) {
-  const repos = [];
-  for (const value of toArray(payload.repo)) repos.push({ name: value });
-  for (const value of toArray(payload.repository)) repos.push({ name: value });
-  for (const value of toArray(payload.repos)) {
-    if (typeof value === "string") repos.push({ name: value });
-    else if (value && typeof value === "object") repos.push({ name: safeText(value.repo || value.repository || value.name), spec: value });
-  }
-  for (const ref of toArray(payload.evidenceRefs)) {
-    const repo = repoFromEvidenceRef(ref);
-    if (repo) repos.push({ name: repo });
-  }
-  return repos.filter((item, index, arr) => item.name && arr.findIndex((other) => other.name === item.name) === index);
-}
-
-function repoFromEvidenceRef(ref) {
-  const text = safeText(ref, "");
-  if (!text) return "";
-
-  const explicit = /^repo:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(text);
-  if (explicit) return explicit[1];
-
-  const github = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:[\/#?]|$)/.exec(text);
-  if (github) return github[1];
-
-  const pathScoped = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+):[^\s]+/.exec(text);
-  if (pathScoped) return pathScoped[1];
-
-  return "";
-}
-
-function collectPathValues(source) {
-  const keys = [
-    "path", "paths", "file", "files", "sourcePath", "sourcePaths", "analysisPath", "analysisPaths",
-    "targetPath", "targetPaths", "targetFile", "targetFiles", "evidencePath", "evidencePaths",
-    "readOnlyPath", "readOnlyPaths", "codePath", "codePaths",
-  ];
-  const paths = [];
-  for (const key of keys) {
-    for (const item of toArray(source?.[key])) {
-      if (typeof item === "string") paths.push(item);
-      else if (item && typeof item === "object") {
-        const nested = safeText(item.path || item.file || item.name, "");
-        if (nested) paths.push(nested);
-      }
-    }
-  }
-  return paths;
-}
-
-function isSafeRelativePath(candidate) {
-  if (!candidate || typeof candidate !== "string") return false;
-  if (candidate.includes("\0")) return false;
-  if (isAbsolute(candidate)) return false;
-  const normalized = candidate.replace(/\\/g, "/");
-  return !normalized.split("/").some((part) => part === "..") && normalized !== ".";
-}
-
-function insideRoot(root, candidate) {
-  const rel = relative(root, candidate);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-}
-
 function readTextFile(path, maxBytes) {
   // #2524/#2528 B5: bounded, boundary-safe read that decides truncation from
   // the bytes actually read (see lib/utf8-byte-budget.mjs readUtf8FilePrefix).
   return readUtf8FilePrefix(path, maxBytes);
-}
-
-function walkTree(root, maxEntries) {
-  const out = [];
-  const ignored = new Set([".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".pytest_cache"]);
-  function walk(dir, prefix = "") {
-    if (out.length >= maxEntries) return;
-    let entries = [];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (out.length >= maxEntries) return;
-      if (ignored.has(entry.name)) continue;
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      out.push(entry.isDirectory() ? `${rel}/` : rel);
-      if (entry.isDirectory()) walk(join(dir, entry.name), rel);
-    }
-  }
-  walk(root);
-  return out;
-}
-
-function resolveRepoRoot(repoName, repoMap) {
-  if (repoMap.has(repoName)) return repoMap.get(repoName);
-  if (repoMap.has(`github.com/${repoName}`)) return repoMap.get(`github.com/${repoName}`);
-  if (repoMap.has("__default__")) return repoMap.get("__default__");
-  const cwd = resolve(process.cwd());
-  if (basename(cwd) === repoName.split("/").pop()) return cwd;
-  return "";
-}
-
-function defaultAnalysisPaths(payload) {
-  const issues = toArray(payload.issues).map((issue) => String(issue));
-  const assignment = safeText(payload.assignment, "");
-  const evidenceRefs = toArray(payload.evidenceRefs).map((ref) => String(ref));
-  const text = `${assignment}\n${issues.join("\n")}\n${evidenceRefs.join("\n")}`;
-  const paths = ["package.json", "README.md"];
-
-  // #1341 and A2AD evidence-comment tasks need the analysis bridge and GitHub
-  // evidence formatting flow, not just generic src tree entries that may exhaust
-  // the prompt budget before reaching the bridge files.
-  if (/1341|evidence[_ -]?comment|analysis[_ -]?bridge|github/i.test(text)) {
-    paths.push(
-      "scripts/hermes-a2a-analysis-bridge.mjs",
-      "scripts/hermes-a2a-analysis-bridge.test.mjs",
-      "scripts/a2a-dispatch-helper.mjs",
-      "scripts/team1-dispatch-wrapper.mjs",
-      "src/github/terminal-brief-evidence.ts",
-      "src/github/terminal-brief-evidence.test.ts",
-      "src/github/types.ts",
-    );
-  }
-
-  // #1351 terminal_brief_sidecar/orchestration consolidation tasks need the
-  // script inventory tool and representative stage scripts before a worker can
-  // make a safe no-delete consolidation recommendation.
-  if (/1351|scripts[_ -]?inventory|terminal[_ -]?brief[_ -]?sidecar|orchestration[_ -]?intelligence/i.test(text)) {
-    paths.push(
-      "scripts/npm-scripts-inventory.mjs",
-      "docs/npm-scripts-inventory.md",
-      "scripts/terminal-brief-sidecar-integration-rehearsal.mjs",
-      "scripts/terminal-brief-sidecar-dry-run-gate.mjs",
-      "scripts/orchestration-intelligence-worker-subagent-spawn-authorization-bridge.mjs",
-    );
-  }
-
-  // #1354 license tasks need the readiness document in addition to package/README.
-  if (/1354|license|public\/stable|public-stable/i.test(text)) {
-    paths.push("docs/public-stable-readiness.md", "LICENSE");
-  }
-
-  return [...new Set(paths)];
 }
 
 function collectEmbeddedSourceEvidence(payload) {
@@ -470,7 +271,9 @@ function buildSourceBlockedResponse(sourceBlocked, fallbackSourceProjection) {
 }
 
 function collectSourceBundle(payload, env) {
-  const repoMap = parseRepoMap(env);
+  // Lib parseRepoMap with this prefix reads A2A_HERMES_ANALYSIS_REPO_MAP_JSON /
+  // _REPO_ROOT after the generic A2A_ANALYSIS_* names, as the former copy did.
+  const repoMap = parseRepoMap(env, "A2A_HERMES_ANALYSIS");
   const repos = collectRepos(payload);
   if (repos.length === 0 && repoMap.has("__default__")) repos.push({ name: "__default__" });
 
