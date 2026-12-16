@@ -10,6 +10,11 @@
  * sends, no GitHub mutation, no live network calls.
  */
 import { readFileSync } from 'node:fs';
+import {
+  BRIDGE_INVALID_JSON_PATTERN,
+  EVIDENCE_CONTRACT_PATTERN,
+  bridgeFailureTexts,
+} from '../../../scripts/a2ad-finalizer-gate.mjs';
 import { encodeMarkdownCell } from './lib/markdown-cell.mjs';
 
 const SOURCE_BLOCKED_PATTERNS = [
@@ -156,9 +161,24 @@ function nonSubstantiveClassification(classification, blocker, reasons) {
   };
 }
 
-function classifyEvidenceContractFailure(text) {
+// #2651: for a lane-shaped record `bridge` holds the finalizer gate's
+// bridge-failure texts. This classifier's lists read only error and the
+// bridge-written output fields; the task intent/message is matched only
+// against the gate's own pattern, with the gate's completion-marker
+// exemption, so a task message quoting a classifier-only pattern cannot flag
+// a lane the gate counts. Without `bridge` (plain text, records with no lane
+// fields) the lists read the whole text as before.
+function bridgeFamilyReasons(patterns, normalized, bridge, gatePattern, taskTextKey) {
+  if (!bridge) return matchPatternSources(patterns, normalized);
+  const reasons = matchPatternSources(patterns, bridge.bridgeFieldText);
+  if (!reasons.length && gatePattern.test(bridge[taskTextKey])) reasons.push(`task text: ${gatePattern.source}`);
+  return reasons;
+}
+
+function classifyEvidenceContractFailure(text, bridge = null) {
   const normalized = asText(text).trim();
-  const invalidJson = matchPatternSources(ANALYSIS_BRIDGE_INVALID_JSON_PATTERNS, normalized);
+  const invalidJson = bridgeFamilyReasons(
+    ANALYSIS_BRIDGE_INVALID_JSON_PATTERNS, normalized, bridge, BRIDGE_INVALID_JSON_PATTERN, 'invalidJsonTaskText');
   if (invalidJson.length) {
     return nonSubstantiveClassification(
       'analysis_bridge_invalid_json',
@@ -195,7 +215,8 @@ function classifyEvidenceContractFailure(text) {
     );
   }
 
-  const handlerArtifactFailure = matchPatternSources(HANDLER_ARTIFACT_FAILURE_PATTERNS, normalized);
+  const handlerArtifactFailure = bridgeFamilyReasons(
+    HANDLER_ARTIFACT_FAILURE_PATTERNS, normalized, bridge, EVIDENCE_CONTRACT_PATTERN, 'taskText');
   if (handlerArtifactFailure.length) {
     return nonSubstantiveClassification(
       'handler_artifact_failure',
@@ -217,7 +238,7 @@ function hasGithubCommentLedger(value) {
   return Object.values(value).some((item) => hasGithubCommentLedger(item));
 }
 
-export function classifyEvidenceText(text) {
+export function classifyEvidenceText(text, bridge = null) {
   const normalized = asText(text).trim();
   if (!normalized) {
     return {
@@ -229,7 +250,7 @@ export function classifyEvidenceText(text) {
     };
   }
 
-  const contractFailure = classifyEvidenceContractFailure(normalized);
+  const contractFailure = classifyEvidenceContractFailure(normalized, bridge);
   if (contractFailure) {
     return contractFailure;
   }
@@ -340,6 +361,16 @@ export function recordCompletion(record) {
   return { state: marker.marked ? 'marked' : 'unmarked', reason: asText(marker.reason).trim().slice(0, 64) };
 }
 
+// A record carrying none of the fields the finalizer gate reads (only
+// top-level body/summary/analysis, or a result without output/error; empty
+// strings do not count) is not a lane record; it keeps the full-text bridge
+// failure scan (#2651).
+function isLaneShaped(record) {
+  if (!record || typeof record !== 'object') return false;
+  return [record.output, record.result?.output, record.error, record.result?.error, record.intent, record.message]
+    .some((value) => value != null && value !== '');
+}
+
 export function classifyEvidenceRecord(record, index = 0) {
   const base = classifyEvidenceRecordBase(record, index);
   const completion = recordCompletion(record);
@@ -416,8 +447,13 @@ function classifyEvidenceRecordBase(record, index = 0) {
     analysis: record?.analysis,
     error: record?.error,
   }).join('\n');
+  // #2651: for a lane-shaped record the invalid-JSON and handler-artifact
+  // families read the finalizer gate's bridge-failure texts (#2648) so the
+  // round closeout report and the gate agree on a lane: model-written output
+  // fields and result.summary (it embeds the model summary) are not read.
+  const bridge = isLaneShaped(record) ? bridgeFailureTexts(record) : null;
 
-  const contractFailure = classifyEvidenceContractFailure(text);
+  const contractFailure = classifyEvidenceContractFailure(text, bridge);
   if (contractFailure) {
     return {
       workerId,
@@ -439,7 +475,7 @@ function classifyEvidenceRecordBase(record, index = 0) {
     };
   }
 
-  const classification = classifyEvidenceText(text);
+  const classification = classifyEvidenceText(text, bridge);
   return {
     workerId,
     taskId,

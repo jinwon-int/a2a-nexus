@@ -130,6 +130,12 @@ const MODEL_AUTHORED_OUTPUT_FIELDS = new Set([
   'lens', 'headSha',
 ]);
 
+// Bridge failure class patterns (#2648), read against bridgeFailureTexts().
+// Exported with it for the evidence classifier behind the round closeout
+// report, which must flag a task's intent/message only on these (#2651).
+const BRIDGE_INVALID_JSON_PATTERN = /openclaw_analysis_failed|analysis_bridge_invalid_json|Hermes analysis bridge response did not contain valid JSON|invalid Hermes analysis JSON schema|Hermes response JSON must be an object|JSON must be an object|candidate was not valid JSON|not valid JSON/i;
+const EVIDENCE_CONTRACT_PATTERN = /docker_runner_failed|without\s+PR\/Done\/Block\s+evidence|PR\/Done\/Block evidence/i;
+
 // Text for the transport/bridge failure classes: error and the
 // bridge/handler-written output fields, without the model-authored ones, plus
 // the task's intent and message unless taskText is false.
@@ -189,6 +195,28 @@ function bridgeParsedAnalysisJson(lane) {
   const completion = laneCompletion(lane);
   return completion.state === 'marked' && completion.reason === 'analysis_json_parsed'
     && completionMarkers(lane).every((marker) => marker.marked);
+}
+
+// Texts the bridge failure classes read (#2648): bridgeText for the
+// evidence-contract class, invalidJsonText (no task intent/message once the
+// bridge parsed strict JSON) for the invalid-JSON class. The parts are
+// returned too for the evidence classifier behind the round closeout report
+// (#2651): bridgeFieldText (error and bridge-written output fields), taskText
+// (intent and message) and invalidJsonTaskText ('' under that exemption).
+function bridgeFailureTexts(lane) {
+  const output = laneOutput(lane);
+  const error = lane.error ?? lane.result?.error ?? {};
+  const parsed = bridgeParsedAnalysisJson(lane);
+  const bridgeText = bridgeEvidenceText(lane, output, error);
+  const bridgeFieldText = bridgeEvidenceText(lane, output, error, { taskText: false });
+  const taskText = nestedText({ intent: lane.intent, message: lane.message });
+  return {
+    bridgeText,
+    invalidJsonText: parsed ? bridgeFieldText : bridgeText,
+    bridgeFieldText,
+    taskText,
+    invalidJsonTaskText: parsed ? '' : taskText,
+  };
 }
 
 function laneRuntime(lane) {
@@ -419,14 +447,11 @@ function classifyLaneEvidence(lane) {
     error,
     message: lane.message,
   });
-  const bridgeText = bridgeEvidenceText(lane, output, error);
   // #2393 marker: once the bridge parsed strict analysis JSON, a task message
   // or intent that quotes an invalid-JSON phrase is not a failure signal, but
   // error and bridge-written output fields still are. The evidence-contract
   // branch gets no such exemption.
-  const invalidJsonText = bridgeParsedAnalysisJson(lane)
-    ? bridgeEvidenceText(lane, output, error, { taskText: false })
-    : bridgeText;
+  const { bridgeText, invalidJsonText } = bridgeFailureTexts(lane);
   const worker = String(workerOf(lane) || '').trim().toLowerCase();
   const statusBucket = classify(lane.status);
   const analysisStatus = String(output.analysisStatus ?? output.status ?? '').trim().toLowerCase();
@@ -502,14 +527,14 @@ function classifyLaneEvidence(lane) {
       reason: wrapperReason,
     };
   }
-  if (/openclaw_analysis_failed|analysis_bridge_invalid_json|Hermes analysis bridge response did not contain valid JSON|invalid Hermes analysis JSON schema|Hermes response JSON must be an object|JSON must be an object|candidate was not valid JSON|not valid JSON/i.test(invalidJsonText)) {
+  if (BRIDGE_INVALID_JSON_PATTERN.test(invalidJsonText)) {
     return {
       evidenceClass: 'analysis_bridge_invalid_json',
       countsTowardQuorum: false,
       reason: 'analysis bridge failed to project strict JSON evidence; treat as transport/contract failure, not worker opinion',
     };
   }
-  if (/docker_runner_failed|without\s+PR\/Done\/Block\s+evidence|PR\/Done\/Block evidence/i.test(bridgeText)) {
+  if (EVIDENCE_CONTRACT_PATTERN.test(bridgeText)) {
     return {
       evidenceClass: 'evidence_contract_failure',
       countsTowardQuorum: false,
@@ -1045,6 +1070,9 @@ export {
   laneCompletion,
   laneOutput,
   classifyLaneEvidence,
+  bridgeFailureTexts,
+  BRIDGE_INVALID_JSON_PATTERN,
+  EVIDENCE_CONTRACT_PATTERN,
   readTasks,
   targetKey,
   citedEvidenceIds,
