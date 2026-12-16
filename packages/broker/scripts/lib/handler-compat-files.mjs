@@ -1,4 +1,4 @@
-// What the handlers/ compat path is made of (#2622).
+// What the handlers/ compat path is made of (#2622, #2621).
 //
 // A worker runs the task handler from handlers/a2a-task-handler.mjs and the
 // hermes analysis bridge from handlers/hermes-a2a-analysis-bridge.mjs, so every
@@ -6,10 +6,34 @@
 // handler dies with ERR_MODULE_NOT_FOUND. worker-artifact-rollout-guard.mjs
 // checks that closure. It used to be a hand-maintained list, which had missed
 // lib/patch-pr-metadata.mjs since #2569; it is now derived from the import graph.
+//
+// Entry files (#2621). The fixed core below is what a worker runs from
+// handlers/ directly; the hermes bridge is reached through a *_BIN variable
+// that points at its handlers/ copy, so no scan of the handler can find it.
+// On top of the core, a file in the closure that resolves a sibling script next
+// to itself with `new URL('./<name>.mjs', import.meta.url)` makes that script a
+// launched entry: run from handlers/, the sibling resolves to
+// handlers/<name>.mjs and its own imports to handlers/, too. That is how the
+// handler launches its in-repo default analysis bridge, so a lib module that
+// bridge starts importing is now required without editing a list here.
+// Launches are followed transitively. A launched file joins the support list
+// only when something also imports it: the file itself is optional (the broker
+// image ships only the hermes bridge, and the handler's preflight reports a
+// missing default bridge), its imports are not.
+//
+// Not derived from every *-a2a-analysis-bridge.mjs / *-a2a-patch-bridge.mjs in
+// the scripts root: a bridge selected by a *_BIN variable runs from wherever the
+// variable points (scripts/ in a normal rollout; the guard checks that path
+// separately), so its imports do not resolve against handlers/, and requiring
+// them would make the image copy modules into handlers/ that nothing there loads.
+// A bridge that is configured to run from handlers/ belongs in the core list.
+// Other ways to resolve a sibling (join(dirname(...)), a template literal or a
+// variable passed to new URL) are not followed.
 
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
+/** The fixed core of the entry files; launched entries are derived on top of it. */
 export const HANDLER_COMPAT_ENTRY_FILENAMES = Object.freeze([
   'a2a-task-handler.mjs',
   'hermes-a2a-analysis-bridge.mjs',
@@ -67,6 +91,15 @@ export function relativeImportSpecifiers(source) {
   return [...String(source).matchAll(RELATIVE_IMPORT_RE)].map((match) => match[1] ?? match[2]);
 }
 
+// Relative .mjs specifiers resolved against the file's own URL with a string
+// literal, `new URL('./x.mjs', import.meta.url)`. Same text-scan caveats as
+// RELATIVE_IMPORT_RE.
+const SIBLING_SCRIPT_URL_RE = /\bnew\s+URL\(\s*(['"])(\.{1,2}\/[^'"]+\.mjs)\1\s*,\s*import\.meta\.url\s*\)/g;
+
+export function siblingScriptSpecifiers(source) {
+  return [...String(source).matchAll(SIBLING_SCRIPT_URL_RE)].map((match) => match[2]);
+}
+
 function readText(filePath) {
   try {
     return readFileSync(filePath, 'utf8');
@@ -75,30 +108,59 @@ function readText(filePath) {
   }
 }
 
-/**
- * The transitive closure of relative imports of the entry files, per scripts
- * root, as sorted root-relative paths with the entry files themselves left out.
- * Imports that leave the root (`../dist/...`) are skipped; the dist guards cover
- * them. A file that cannot be read stays in the result, so the caller reports it
- * as missing instead of losing it.
- */
-export function deriveHandlerSupportFilenames(roots, entryFilenames = HANDLER_COMPAT_ENTRY_FILENAMES) {
-  const found = new Set();
-  for (const root of new Set(roots.map((value) => resolve(value)))) {
-    const queue = entryFilenames.filter((filename) => existsSync(join(root, filename)));
-    const seen = new Set(queue);
-    while (queue.length > 0) {
-      const current = queue.shift();
-      const text = readText(join(root, current));
-      if (text === undefined) continue;
-      for (const specifier of relativeImportSpecifiers(text)) {
+function uniqueRoots(roots) {
+  return new Set(roots.map((value) => resolve(value)));
+}
+
+// One root: the files reached by import and by sibling launch from the core
+// entries, following both kinds of edge from every file reached.
+function scanHandlerCompatClosure(root, coreEntries) {
+  const imported = new Set();
+  const launched = new Set();
+  const queue = coreEntries.filter((filename) => existsSync(join(root, filename)));
+  const seen = new Set(queue);
+  while (queue.length > 0) {
+    const current = queue.shift();
+    const text = readText(join(root, current));
+    if (text === undefined) continue;
+    const edges = [[relativeImportSpecifiers(text), imported], [siblingScriptSpecifiers(text), launched]];
+    for (const [specifiers, reached] of edges) {
+      for (const specifier of specifiers) {
         const target = relative(root, resolve(root, dirname(current), specifier)).replace(/\\/g, '/');
-        if (target === '..' || target.startsWith('../') || isAbsolute(target) || seen.has(target)) continue;
+        if (target === '..' || target.startsWith('../') || isAbsolute(target)) continue;
+        reached.add(target);
+        if (seen.has(target)) continue;
         seen.add(target);
-        found.add(target);
         queue.push(target);
       }
     }
+  }
+  return { imported, launched };
+}
+
+/**
+ * The entry files, sorted: the fixed core plus every launched entry found in
+ * any of the scripts roots. A launched file need not exist.
+ */
+export function deriveHandlerCompatEntryFilenames(roots, coreEntries = HANDLER_COMPAT_ENTRY_FILENAMES) {
+  const entries = new Set(coreEntries);
+  for (const root of uniqueRoots(roots)) {
+    for (const filename of scanHandlerCompatClosure(root, coreEntries).launched) entries.add(filename);
+  }
+  return [...entries].sort();
+}
+
+/**
+ * The transitive closure of relative imports of the entry files (the core and
+ * the launched entries), per scripts root, as sorted root-relative paths with
+ * the core entries left out. Imports that leave the root (`../dist/...`) are
+ * skipped; the dist guards cover them. A file that cannot be read stays in the
+ * result, so the caller reports it as missing instead of losing it.
+ */
+export function deriveHandlerSupportFilenames(roots, entryFilenames = HANDLER_COMPAT_ENTRY_FILENAMES) {
+  const found = new Set();
+  for (const root of uniqueRoots(roots)) {
+    for (const filename of scanHandlerCompatClosure(root, entryFilenames).imported) found.add(filename);
   }
   for (const entry of entryFilenames) found.delete(entry);
   return [...found].sort();
