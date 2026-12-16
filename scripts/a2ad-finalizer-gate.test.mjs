@@ -294,6 +294,131 @@ test('structured #1725 bridge failure record classifies as analysis_bridge_inval
   assert.match(t2?.reason ?? '', /transport\/contract|worker opinion/i);
 });
 
+// ─── #2648 bridge failure phrases quoted by the model ───────────────────────
+
+// A parsed analysis output whose model-written fields quote the invalid-JSON
+// and evidence-contract phrases found in the reviewed tests.
+function quotingOutput(extra = {}) {
+  return {
+    ...analysisOutput([
+      'The parse test expects message: "could not parse task Payload JSON: invalid Payload JSON: Payload JSON must be an object".',
+      'A second case asserts the bridge error "candidate was not valid JSON" for a truncated body.',
+    ], {
+      risks: ['The fixture text "not valid JSON" is matched by substring, so a rename would silently miss it.'],
+      recommendations: ['Keep the docker_runner_failed and PR/Done/Block evidence wording out of test names.'],
+    }),
+    summary: 'Reviewed the Payload JSON must be an object path.',
+    analysisSummary: 'not valid JSON handling reviewed',
+    evidenceRefs: ['file.ts:1', 'fixture line: "not valid JSON"'],
+    verdict: 'fail: JSON must be an object',
+    lens: 'test-adequacy of the candidate was not valid JSON path',
+    recoverySource: 'direct_stdout',
+    ...extra,
+  };
+}
+
+test('#2648: a completion-marked parsed lane that quotes invalid-JSON phrases in its findings counts toward quorum', () => {
+  const tasks = [
+    lane('t1', 'succeeded', { order: 1, worker: 'workerAlpha' }),
+    lane('t2', 'succeeded', {
+      order: 2,
+      worker: 'workerGamma',
+      top: { output: quotingOutput({ completion: { marked: true, reason: 'analysis_json_parsed' } }) },
+    }),
+    lane('t3', 'succeeded', { order: 3, worker: 'workerBeta' }),
+  ];
+  assert.equal(classifyLaneEvidence(tasks[1]).evidenceClass, 'substantive');
+  const result = computeVerdict(tasks, { round: ROUND, quorum: null, perTarget: null, draft: 'Cites t1, t2 and t3.' });
+  assert.equal(result.verdict, 'FINAL');
+  assert.equal(result.succeeded, 3);
+  assert.equal(result.nonSubstantive, 0);
+  assert.deepEqual(result.reasons, []);
+});
+
+test('#2648: an unmarked lane quoting bridge failure phrases only in model-written fields stays substantive', () => {
+  const quoting = lane('t2', 'succeeded', { top: { output: quotingOutput({
+    verdictRaw: 'not valid JSON',
+    headSha: 'quoted: not valid JSON',
+    structured: { keyResults: ['JSON must be an object'], lens: 'not valid JSON' },
+    reviewLineage: { note: 'openclaw_analysis_failed is quoted from the diff' },
+    blockerFindings: ['analysis_bridge_invalid_json is asserted by the test'],
+    nonBlockingFindings: ['fixture says without PR/Done/Block evidence'],
+  }) } });
+  assert.deepEqual(classifyLaneEvidence(quoting), { evidenceClass: 'substantive', countsTowardQuorum: true, reason: '' });
+});
+
+test('#2648: the analysis_json_parsed marker keeps a quoting task message from reclassifying the lane', () => {
+  const message = 'Review the fix for the "not valid JSON" / "JSON must be an object" misclassification.';
+  const output = { ...analysisOutput(['The gate regex fires on quoted text; the fix scopes it to bridge fields.']) };
+  const withCompletion = (completion) => lane('t-m', 'succeeded', { top: { message, output: { ...output, ...(completion ? { completion } : {}) } } });
+  assert.equal(classifyLaneEvidence(withCompletion({ marked: true, reason: 'analysis_json_parsed' })).evidenceClass, 'substantive');
+  const quotingIntent = lane('t-i', 'succeeded', { top: {
+    intent: 'analyze: not valid JSON',
+    output: { ...output, completion: { marked: true, reason: 'analysis_json_parsed' } },
+  } });
+  assert.equal(classifyLaneEvidence(quotingIntent).evidenceClass, 'substantive');
+  // The marker, not a message exclusion, clears it: the task message is still
+  // scanned for legacy lanes, and prose recovery is not a strict-JSON parse.
+  assert.equal(classifyLaneEvidence(withCompletion(null)).evidenceClass, 'analysis_bridge_invalid_json');
+  assert.equal(classifyLaneEvidence(withCompletion({ marked: true, reason: 'prose_recovered' })).evidenceClass, 'analysis_bridge_invalid_json');
+});
+
+test('#2648: under the marker, failure signals in error or bridge-written output fields still classify as invalid JSON', () => {
+  // A parsed, marked lane whose record still carries a bridge failure (for
+  // example an earlier attempt's error left on a retried task).
+  const marked = { ...analysisOutput(['A task-specific finding about the parser fix.']), completion: { marked: true, reason: 'analysis_json_parsed' } };
+  const inError = lane('t-e', 'succeeded', { top: {
+    output: marked,
+    error: { code: 'openclaw_analysis_failed', message: 'Claude output candidate was not valid JSON' },
+  } });
+  assert.equal(classifyLaneEvidence(inError).evidenceClass, 'analysis_bridge_invalid_json');
+  const inBridgeStatus = lane('t-b', 'succeeded', { top: { output: { ...marked, bridgeStatus: 'analysis_bridge_invalid_json' } } });
+  assert.equal(classifyLaneEvidence(inBridgeStatus).evidenceClass, 'analysis_bridge_invalid_json');
+});
+
+test('#2648: contradictory completion markers (output marked, error marked=false) get no marker exemption', () => {
+  const message = 'Review the "not valid JSON" handling.';
+  const output = { ...analysisOutput(['A task-specific finding about the parser fix.']), completion: { marked: true, reason: 'analysis_json_parsed' } };
+  const consistent = lane('t-c1', 'succeeded', { top: { message, output } });
+  assert.equal(classifyLaneEvidence(consistent).evidenceClass, 'substantive');
+  // laneCompletion reads output.completion first and reports 'marked', but the
+  // handler stamp says the lane did not complete: the task message is scanned again.
+  const contradictory = lane('t-c2', 'succeeded', { top: {
+    message,
+    output,
+    error: { code: 'handler_exit_nonzero', details: { completion: { marked: false, reason: 'analysis_blocked' } } },
+  } });
+  assert.equal(classifyLaneEvidence(contradictory).evidenceClass, 'analysis_bridge_invalid_json');
+});
+
+test('#2648: the evidence-contract branch has no completion-marker exemption', () => {
+  const output = { ...analysisOutput(['A task-specific finding about the patch lane.']), completion: { marked: true, reason: 'analysis_json_parsed' } };
+  const quotingMessage = lane('t-x', 'succeeded', { top: { message: 'Re-check the docker_runner_failed handling.', output } });
+  assert.equal(classifyLaneEvidence(quotingMessage).evidenceClass, 'evidence_contract_failure');
+});
+
+test('#2648: bridge-written failure text still classifies when the model-written fields are clean', () => {
+  const clean = analysisOutput(['A task-specific finding about the parser fix.']);
+  const failedLane = lane('t-f', 'failed', { top: { error: {
+    code: 'handler_exit_nonzero',
+    message: 'Claude output candidate was not valid JSON',
+    details: { completion: { marked: false, reason: 'analysis_bridge_invalid_json' } },
+  } } });
+  assert.equal(classifyLaneEvidence(failedLane).evidenceClass, 'analysis_bridge_invalid_json');
+  const succeededWithError = lane('t-s', 'succeeded', { top: {
+    output: clean,
+    error: { code: 'openclaw_analysis_failed', message: 'Hermes response JSON must be an object' },
+  } });
+  assert.equal(classifyLaneEvidence(succeededWithError).evidenceClass, 'analysis_bridge_invalid_json');
+  const handlerField = lane('t-h', 'succeeded', { top: { output: { ...clean, bridgeStatus: 'analysis_bridge_invalid_json' } } });
+  assert.equal(classifyLaneEvidence(handlerField).evidenceClass, 'analysis_bridge_invalid_json');
+  const dockerRunner = lane('t-d', 'succeeded', { top: {
+    output: clean,
+    error: { code: 'handler_exit_nonzero', details: { error: { code: 'docker_runner_failed' } } },
+  } });
+  assert.equal(classifyLaneEvidence(dockerRunner).evidenceClass, 'evidence_contract_failure');
+});
+
 test('queued mobileBeta lane is labeled mobile_limited and cannot satisfy quorum (#958)', () => {
   const tasks = [
     lane('t1', 'succeeded', { worker: 'workerEpsilon' }),

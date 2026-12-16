@@ -119,6 +119,28 @@ function nestedText(value) {
   return '';
 }
 
+// Lane output fields whose text the model writes (the bridge only normalizes
+// them). A parsed lane may quote a bridge failure phrase in a finding, so the
+// transport/bridge failure regexes must not read these (#2648).
+// lens/headSha are strict-JSON keys the bridge nests under `structured`;
+// listed too for records that carry them at the top level.
+const MODEL_AUTHORED_OUTPUT_FIELDS = new Set([
+  'summary', 'analysisSummary', 'findings', 'risks', 'recommendations', 'evidenceRefs',
+  'blockerFindings', 'nonBlockingFindings', 'reviewLineage', 'verdict', 'verdictRaw', 'structured',
+  'lens', 'headSha',
+]);
+
+// Text for the transport/bridge failure classes: error and the
+// bridge/handler-written output fields, without the model-authored ones, plus
+// the task's intent and message unless taskText is false.
+function bridgeEvidenceText(lane, output, error, { taskText = true } = {}) {
+  const bridgeOutput = output && typeof output === 'object' && !Array.isArray(output)
+    ? Object.fromEntries(Object.entries(output).filter(([key]) => !MODEL_AUTHORED_OUTPUT_FIELDS.has(key)))
+    : output;
+  const task = taskText ? { intent: lane.intent, message: lane.message } : {};
+  return nestedText({ ...task, output: bridgeOutput, error });
+}
+
 function workerOf(lane) {
   return lane.assignedWorkerId || lane.targetNodeId || lane.target?.id || null;
 }
@@ -142,17 +164,31 @@ function laneOutput(lane) {
 // else without a marker is a pre-#2393 'legacy' lane, treated as before.
 // Needs full task records (`?detail=full` / GET /tasks/:id): list reads drop
 // error.details.
-function laneCompletion(lane) {
+function completionMarkers(lane) {
   const output = laneOutput(lane);
   const error = lane.error ?? lane.result?.error ?? {};
-  const marker = [output?.completion, error?.details?.completion, error?.details?.nestedError?.details?.completion]
-    .find((value) => value && typeof value === 'object' && typeof value.marked === 'boolean');
+  return [output?.completion, error?.details?.completion, error?.details?.nestedError?.details?.completion]
+    .filter((value) => value && typeof value === 'object' && typeof value.marked === 'boolean');
+}
+
+function laneCompletion(lane) {
+  const error = lane.error ?? lane.result?.error ?? {};
+  const marker = completionMarkers(lane)[0];
   if (!marker && error?.code === 'handler_timeout') return { state: 'unmarked', reason: 'handler_timeout' };
   if (!marker) return { state: 'legacy', reason: '' };
   return {
     state: marker.marked ? 'marked' : 'unmarked',
     reason: hasText(marker.reason) ? String(marker.reason).trim().slice(0, 64) : '',
   };
+}
+
+// #2648: the bridge parsed strict analysis JSON (marked, analysis_json_parsed).
+// A record whose markers contradict each other (another stamp says
+// marked=false) is not trusted and gets no exemption.
+function bridgeParsedAnalysisJson(lane) {
+  const completion = laneCompletion(lane);
+  return completion.state === 'marked' && completion.reason === 'analysis_json_parsed'
+    && completionMarkers(lane).every((marker) => marker.marked);
 }
 
 function laneRuntime(lane) {
@@ -374,13 +410,23 @@ function classifyLaneEvidence(lane) {
   const error = lane.error ?? lane.result?.error ?? {};
   // Evidence-class regexes must not scan payload.sourceBundle content: source
   // files often quote historical wrapper/error phrases and would otherwise
-  // poison classification for real analysis lanes (#960).
+  // poison classification for real analysis lanes (#960). evidenceText keeps
+  // the model-written fields for the content-based source-projection classes;
+  // the bridge failure classes read bridgeText, which drops them (#2648).
   const evidenceText = nestedText({
     intent: lane.intent,
     output,
     error,
     message: lane.message,
   });
+  const bridgeText = bridgeEvidenceText(lane, output, error);
+  // #2393 marker: once the bridge parsed strict analysis JSON, a task message
+  // or intent that quotes an invalid-JSON phrase is not a failure signal, but
+  // error and bridge-written output fields still are. The evidence-contract
+  // branch gets no such exemption.
+  const invalidJsonText = bridgeParsedAnalysisJson(lane)
+    ? bridgeEvidenceText(lane, output, error, { taskText: false })
+    : bridgeText;
   const worker = String(workerOf(lane) || '').trim().toLowerCase();
   const statusBucket = classify(lane.status);
   const analysisStatus = String(output.analysisStatus ?? output.status ?? '').trim().toLowerCase();
@@ -456,14 +502,14 @@ function classifyLaneEvidence(lane) {
       reason: wrapperReason,
     };
   }
-  if (/openclaw_analysis_failed|analysis_bridge_invalid_json|Hermes analysis bridge response did not contain valid JSON|invalid Hermes analysis JSON schema|Hermes response JSON must be an object|JSON must be an object|candidate was not valid JSON|not valid JSON/i.test(evidenceText)) {
+  if (/openclaw_analysis_failed|analysis_bridge_invalid_json|Hermes analysis bridge response did not contain valid JSON|invalid Hermes analysis JSON schema|Hermes response JSON must be an object|JSON must be an object|candidate was not valid JSON|not valid JSON/i.test(invalidJsonText)) {
     return {
       evidenceClass: 'analysis_bridge_invalid_json',
       countsTowardQuorum: false,
       reason: 'analysis bridge failed to project strict JSON evidence; treat as transport/contract failure, not worker opinion',
     };
   }
-  if (/docker_runner_failed|without\s+PR\/Done\/Block\s+evidence|PR\/Done\/Block evidence/i.test(evidenceText)) {
+  if (/docker_runner_failed|without\s+PR\/Done\/Block\s+evidence|PR\/Done\/Block evidence/i.test(bridgeText)) {
     return {
       evidenceClass: 'evidence_contract_failure',
       countsTowardQuorum: false,
