@@ -29,7 +29,8 @@
 //   node_modules/<npm-package>/              vendored real packages from the repo root node_modules when the worker
 //                                           closure needs them (e.g. zod) — workspace packages take precedence
 //
-// Exit codes: 0 ok · 1 packing failure (e.g. missing dist) · 2 usage error.
+// Exit codes: 0 ok · 1 packing failure (e.g. missing dist, or a packed file's
+// relative import that does not resolve inside the artifact, #2653) · 2 usage error.
 // The JSON summary on stdout lists packed workspaces and any EXTERNAL (npm)
 // bare imports found — external deps are reported, never guessed: pre-seed
 // them in the artifact's node_modules yourself if a payload file needs one.
@@ -39,6 +40,7 @@ import { join, relative, resolve, dirname } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { cpSync } from 'node:fs';
+import { checkArtifactPayloadImports, listArtifactPayloadFiles } from './lib/handler-compat-files.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const VERBOSE = process.argv.includes('--verbose');
@@ -155,7 +157,6 @@ function listJsFiles(dir, into = []) {
 // packing
 // ---------------------------------------------------------------------------
 
-const PAYLOAD_EXCLUDE = /(^|[\\/])[^\\/]*\.test\.mjs$/;
 const writtenFiles = [];
 const externalDeps = new Set();
 
@@ -204,14 +205,29 @@ function packWorkspacePackage(name, workspaces, packed) {
 
 const workspaces = indexWorkspacePackages();
 
-// 1. Payload: every non-test .mjs under packages/broker/scripts (+ lib/).
-const payloadFiles = [];
-for (const file of listJsFiles(payloadSourceDir)) {
-  if (!file.endsWith('.mjs') || PAYLOAD_EXCLUDE.test(file)) continue;
-  if (file === join(payloadSourceDir, 'worker-artifact-pack.mjs')) continue; // repo-side tool, not payload
-  payloadFiles.push(file);
+// 1. Payload: every non-test .mjs under packages/broker/scripts, recursively,
+//    except the packer itself (selection in lib/handler-compat-files.mjs).
+const payloadFiles = listArtifactPayloadFiles(payloadSourceDir).map((file) => join(payloadSourceDir, file));
+
+// Every relative import of a packed file must resolve inside the artifact, and
+// no listed repo-only file may be in the handlers/ runtime closure (#2653):
+// checked before anything is written, in --check too. The listed exceptions
+// live in lib/handler-compat-files.mjs.
+const importCheck = checkArtifactPayloadImports(payloadSourceDir);
+if (importCheck.unresolved.length > 0 || importCheck.stale.length > 0 || importCheck.inRuntimeClosure.length > 0) {
+  const describe = ({ file, specifier }) => `${file} → ${specifier}`;
+  const problems = [
+    ...importCheck.unresolved.map((entry) => `${describe(entry)} (artifact-relative target ${entry.resolvesTo})`),
+    ...importCheck.stale.map((entry) => `${describe(entry)} (listed exception, no longer an unresolved import)`),
+    ...importCheck.inRuntimeClosure.map((file) => `${file} (listed exception, now in the handlers/ runtime closure)`),
+  ];
+  fail(`packed payload has relative imports that do not resolve inside the artifact: ${problems.join('; ')}`, {
+    unresolvedImports: importCheck.unresolved,
+    staleExceptions: importCheck.stale,
+    exceptionsInRuntimeClosure: importCheck.inRuntimeClosure,
+    hint: 'files are relative to packages/broker/scripts. Import only packed payload files or ../dist/…, or add a reasoned entry to ARTIFACT_REPO_ONLY_IMPORTS in lib/handler-compat-files.mjs for a repo-only tool; delete a stale entry; keep a listed file, and every file that imports it, out of the worker entries\' import closure (#2653)',
+  });
 }
-payloadFiles.sort();
 
 for (const src of payloadFiles) {
   const rel = relative(payloadSourceDir, src);
@@ -344,6 +360,12 @@ if (!distClosure.has(buildInfoSrc)) {
   writeFile(buildInfoSrc, join(artifactRoot, 'dist', 'build-info.json'));
 }
 
+// Report only (#2653): payload imports of compiled modules that the shipped dist
+// closure (with build-info.json) leaves out. The import check accepts dist/ as a
+// tree, so these pass, but such a script cannot run from the artifact.
+const distOutsideClosure = importCheck.distImports
+  .filter(({ target }) => !distClosure.has(join(brokerDistRoot, target.slice('dist/'.length))));
+
 const summary = {
   ok: true,
   checkOnly: CHECK_ONLY,
@@ -360,6 +382,14 @@ const summary = {
   packedWorkspaces: [...packed].sort(),
   vendoredNpmDeps: [...vendored].sort(),
   externalDeps: [...externalDeps].sort(),
+  importCheck: {
+    checkedImports: importCheck.checked,
+    repoOnlyExceptions: importCheck.excepted.map(({ file, specifier }) => `${file} → ${specifier}`),
+    distOutsideClosure: {
+      imports: distOutsideClosure.length,
+      scripts: new Set(distOutsideClosure.map(({ file }) => file)).size,
+    },
+  },
   verify: `A2A_WORKER_ROOT=${artifactRoot} node ${join(payloadSourceDir, 'worker-artifact-rollout-guard.mjs')} --deployed`,
 };
 process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);

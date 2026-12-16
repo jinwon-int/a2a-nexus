@@ -17,9 +17,14 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { ARTIFACT_REPO_ONLY_IMPORTS, checkArtifactPayloadImports, listArtifactPayloadFiles } from './lib/handler-compat-files.mjs';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const packerPath = join(testDir, 'worker-artifact-pack.mjs');
+const listedImports = ARTIFACT_REPO_ONLY_IMPORTS.map(({ file, specifier }) => `${file} → ${specifier}`).sort();
+// 고정 입력의 dist import는 보간으로 만든다: scripts/check-dist-import-resolution.mjs가
+// 이 시험 파일의 리터럴 import 지정자도 실제 import로 검사하기 때문이다.
+const DIST = 'dist';
 
 const HANDLER_SOURCE = [
   "import { resolveWorkerModelInputs } from './worker-model-policy.mjs';",
@@ -51,6 +56,16 @@ function makeFakeRepo() {
   writeFileSync(join(scripts, 'worker-artifact-rollout-guard.mjs'), '// guard ships with the payload\n');
   writeFileSync(join(scripts, 'worker-artifact-pack.test.mjs'), 'import test from "node:test";\n'); // 제외 대상
   writeFileSync(join(lib, 'source-carriers.mjs'), 'export const stats = () => 0;\n');
+  // 저장소 전용 import 예외 목록(#2653)의 파일 — 목록의 항목이 가리키는 import가
+  // 고정 입력에 없으면 그 항목이 낡은 것으로 판정돼 packer가 실패한다.
+  const listedByFile = new Map();
+  for (const { file, specifier } of ARTIFACT_REPO_ONLY_IMPORTS) {
+    listedByFile.set(file, [...(listedByFile.get(file) ?? []), `import '${specifier}';`]);
+  }
+  for (const [file, lines] of listedByFile) {
+    mkdirSync(dirname(join(scripts, file)), { recursive: true });
+    writeFileSync(join(scripts, file), `${lines.join('\n')}\n`);
+  }
 
   // workspace package 1: a2a-attestation (dist가 트랜지티브 워크스페이스 임포트를 가짐)
   const attestation = join(repo, 'packages', 'attestation');
@@ -239,4 +254,147 @@ test('packer fails closed when dist/build-info.json is missing (#2423)', () => {
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
+});
+
+test('packer fails before writing when a packed file imports outside the artifact, in --check too (#2653)', () => {
+  const { repo, scripts } = makeFakeRepo();
+  try {
+    writeFileSync(join(scripts, 'repo-tool.mjs'), "import { x } from '../../../scripts/x.mjs';\nexport const y = x;\n");
+    // lib/에서 ../dist/는 scripts/dist/로 풀린다 — dist/ 트리가 아니다
+    writeFileSync(join(scripts, 'lib', 'source-carriers.mjs'), `import { d } from '../${DIST}/d.js';\nexport const stats = () => d;\n`);
+    for (const args of [[], ['--check']]) {
+      const result = runPacker(repo, args);
+      assert.equal(result.status, 1, result.stderr || result.stdout);
+      const summary = JSON.parse(result.stdout);
+      assert.equal(summary.ok, false);
+      assert.match(summary.error, /do not resolve inside the artifact/);
+      assert.match(summary.error, /repo-tool\.mjs → \.\.\/\.\.\/\.\.\/scripts\/x\.mjs/);
+      assert.match(summary.error, /lib\/source-carriers\.mjs → \.\.\/dist\/d\.js/);
+      assert.deepEqual(summary.unresolvedImports, [
+        { file: 'lib/source-carriers.mjs', specifier: '../dist/d.js', resolvesTo: 'scripts/dist/d.js' },
+        { file: 'repo-tool.mjs', specifier: '../../../scripts/x.mjs', resolvesTo: '../../scripts/x.mjs' },
+      ]);
+      assert.deepEqual(summary.staleExceptions, []);
+      assert.match(summary.hint, /ARTIFACT_REPO_ONLY_IMPORTS/);
+      assert.equal(existsSync(join(repo, 'artifact')), false);
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('packer accepts listed repo-only imports and dist/ imports, and still packs those files (#2653)', () => {
+  const { repo, scripts } = makeFakeRepo();
+  try {
+    // 패커가 싣는 dist closure 밖의 컴파일 모듈도 dist/ 트리로 받아들인다
+    writeFileSync(join(scripts, 'dist-user.mjs'), [
+      `import { a } from '../${DIST}/core/not-in-closure.js';`,
+      `import { ready } from '../${DIST}/worker.js';`,
+      "import { stats } from './lib/source-carriers.mjs';",
+      'export const v = a + stats() + ready;',
+      '',
+    ].join('\n'));
+    writeFileSync(join(scripts, 'lib', 'helper.mjs'), [
+      `import { b } from '../../${DIST}/core/other.js';`,
+      "import { resolveWorkerModelInputs } from '../worker-model-policy.mjs';",
+      "const later = () => import('./source-carriers.mjs');",
+      'export const w = [b, resolveWorkerModelInputs, later];',
+      '',
+    ].join('\n'));
+    for (const args of [[], ['--check']]) {
+      const result = runPacker(repo, args);
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const summary = JSON.parse(result.stdout);
+      assert.equal(summary.ok, true);
+      assert.deepEqual([...summary.importCheck.repoOnlyExceptions].sort(), listedImports);
+      assert.ok(summary.importCheck.checkedImports >= listedImports.length + 7);
+      // 보고만 한다: 실린 dist closure(worker.js 포함) 밖을 가리키는 import 2건, 스크립트 2개
+      assert.deepEqual(summary.importCheck.distOutsideClosure, { imports: 2, scripts: 2 });
+      // packer와 import 검사는 같은 payload 선택을 쓴다
+      assert.equal(summary.payloadFiles, listArtifactPayloadFiles(scripts).length);
+    }
+    const artifact = join(repo, 'artifact');
+    for (const { file } of ARTIFACT_REPO_ONLY_IMPORTS) {
+      assert.equal(existsSync(join(artifact, 'scripts', file)), true, file);
+      assert.equal(existsSync(join(artifact, 'handlers', file)), true, file);
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('packer fails on a listed repo-only import that no longer exists (#2653)', () => {
+  const { repo, scripts } = makeFakeRepo();
+  try {
+    const entry = ARTIFACT_REPO_ONLY_IMPORTS.find(({ file }) => file === 'run-test-manifest.mjs');
+    writeFileSync(join(scripts, entry.file), 'export const moved = true;\n');
+    const result = runPacker(repo, ['--check']);
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    const summary = JSON.parse(result.stdout);
+    assert.equal(summary.ok, false);
+    assert.deepEqual(summary.unresolvedImports, []);
+    assert.deepEqual(summary.staleExceptions, [{ file: entry.file, specifier: entry.specifier }]);
+    assert.match(summary.error, /listed exception, no longer an unresolved import/);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('packer fails when a listed repo-only file enters the handlers/ runtime closure (#2653)', () => {
+  const cases = [
+    {
+      // core entry → 목록에 없는 파일 → 목록의 파일 (전이)
+      files: {
+        'a2a-task-handler.mjs': `${HANDLER_SOURCE}import './round-closeout-report.mjs';\n`,
+        'round-closeout-report.mjs': "import { classify } from './a2ad-evidence-classifier.mjs';\nexport const r = classify;\n",
+      },
+      expected: ['a2ad-evidence-classifier.mjs'],
+    },
+    {
+      // core entry가 new URL로 띄우는 launched entry → 목록의 파일
+      files: {
+        'a2a-task-handler.mjs': `${HANDLER_SOURCE}export const bridge = new URL('./default-bridge.mjs', import.meta.url);\n`,
+        'default-bridge.mjs': "import { run } from './run-test-manifest.mjs';\nexport const b = run;\n",
+      },
+      expected: ['run-test-manifest.mjs'],
+    },
+  ];
+  for (const { files, expected } of cases) {
+    const { repo, scripts } = makeFakeRepo();
+    try {
+      for (const [file, source] of Object.entries(files)) writeFileSync(join(scripts, file), source);
+      for (const args of [[], ['--check']]) {
+        const result = runPacker(repo, args);
+        assert.equal(result.status, 1, result.stderr || result.stdout);
+        const summary = JSON.parse(result.stdout);
+        assert.equal(summary.ok, false);
+        assert.deepEqual(summary.unresolvedImports, []);
+        assert.deepEqual(summary.staleExceptions, []);
+        assert.deepEqual(summary.exceptionsInRuntimeClosure, expected);
+        assert.ok(
+          summary.error.includes(`${expected[0]} (listed exception, now in the handlers/ runtime closure)`),
+          summary.error,
+        );
+        assert.equal(existsSync(join(repo, 'artifact')), false);
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test('the real payload tree resolves inside the artifact except exactly the listed repo-only imports (#2653)', () => {
+  // packer와 같은 payload 선택(listArtifactPayloadFiles)으로 실제 트리를 검사한다
+  const payloadCount = listArtifactPayloadFiles(testDir).length;
+  assert.ok(payloadCount > 100, `payload files: ${payloadCount}`);
+  const result = checkArtifactPayloadImports(testDir);
+  assert.deepEqual(result.unresolved, []);
+  assert.deepEqual(result.stale, []);
+  assert.deepEqual(result.inRuntimeClosure, []);
+  assert.deepEqual(result.excepted.map(({ file, specifier }) => `${file} → ${specifier}`).sort(), listedImports);
+  assert.deepEqual(
+    [...new Set(ARTIFACT_REPO_ONLY_IMPORTS.map(({ file }) => file))].sort(),
+    ['a2ad-evidence-classifier.mjs', 'export-attestation-bundle.mjs', 'release-gate.mjs', 'run-test-manifest.mjs'],
+  );
+  for (const entry of ARTIFACT_REPO_ONLY_IMPORTS) assert.ok(entry.reason.trim().length > 20, `${entry.file}: reason`);
 });
