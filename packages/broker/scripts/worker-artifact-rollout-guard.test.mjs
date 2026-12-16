@@ -2,11 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve, dirname } from 'node:path';
+import { basename, join, resolve, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { __test as handlerInternals } from './a2a-task-handler.mjs';
-import { deriveHandlerSupportFilenames, missingHandlerSupportCopies, relativeImportSpecifiers } from './lib/handler-compat-files.mjs';
+import { DEFAULT_ANALYSIS_BRIDGE, __test as handlerInternals } from './a2a-task-handler.mjs';
+import {
+  HANDLER_COMPAT_ENTRY_FILENAMES,
+  deriveHandlerCompatEntryFilenames,
+  deriveHandlerSupportFilenames,
+  missingHandlerSupportCopies,
+  relativeImportSpecifiers,
+  siblingScriptSpecifiers,
+} from './lib/handler-compat-files.mjs';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const guardPath = join(testDir, 'worker-artifact-rollout-guard.mjs');
@@ -1073,10 +1080,39 @@ test('deployed guard fails closed when patch PR metadata support module is missi
   );
 });
 
+// #2621: a bridge the handler launches next to itself runs from handlers/ too,
+// so a lib module only that bridge imports must be deployed there.
+test('deployed guard fails closed when a lib module of a bridge the handler launches is missing from handlers compat path (#2621)', () => {
+  const { root } = makeWorkerRoot();
+  try {
+    const launchingHandler = `${handlerSource}\nconst BRIDGE = new URL('./fixture-a2a-analysis-bridge.mjs', import.meta.url);\n`;
+    const bridge = "import { b } from './lib/fixture-bridge-only.mjs';\n";
+    for (const dir of ['scripts', 'handlers']) {
+      writeFileSync(join(root, dir, 'a2a-task-handler.mjs'), launchingHandler);
+      writeFileSync(join(root, dir, 'fixture-a2a-analysis-bridge.mjs'), bridge);
+    }
+    writeFileSync(join(root, 'scripts', 'lib', 'fixture-bridge-only.mjs'), 'export const b = 1;\n');
+    const support = () => JSON.parse(runGuard(root).stdout).results.find((r) => r.guard === 'handler-support-compat-path');
+    const missing = support();
+    assert.equal(missing?.ok, false, JSON.stringify(missing));
+    assert.deepEqual(
+      missing.detail.failed.map((entry) => entry.detail?.compatPath?.replace(/\\/g, '/').split('/handlers/')[1]),
+      ['lib/fixture-bridge-only.mjs'],
+    );
+    assert.ok(missing.detail.requiredFiles.includes('lib/fixture-bridge-only.mjs'));
+    assert.equal(missing.detail.requiredFiles.includes('fixture-a2a-analysis-bridge.mjs'), false, 'the launched bridge itself stays optional');
+    writeFileSync(join(root, 'handlers', 'lib', 'fixture-bridge-only.mjs'), 'export const b = 1;\n');
+    assert.equal(support()?.ok, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // #2622: the support list is derived from the import graph of the files that
 // are deployed to handlers/, and --docker-check runs against the monorepo
-// Dockerfile. A new relative import in the handler or the hermes bridge that is
-// not copied into the image's handlers/ path fails this test in CI.
+// Dockerfile. A new relative import in the handler, the hermes bridge or a
+// bridge the handler launches next to itself (#2621) that is not copied into
+// the image's handlers/ path fails this test in CI.
 function directRelativeImports(file) {
   const source = readFileSync(join(testDir, file), 'utf8');
   const specifiers = [...source.matchAll(/\bfrom\s*['"](\.\/[^'"]+)['"]/g)].map((match) => match[1]);
@@ -1104,10 +1140,10 @@ test('docker check passes on the repository Dockerfile with the support list der
   assert.equal(inclusion?.ok, true, JSON.stringify(inclusion));
   const supportFiles = inclusion.detail.supportFiles;
   assert.deepEqual(supportFiles, [...supportFiles].sort());
-  for (const required of [
-    ...directRelativeImports('a2a-task-handler.mjs'),
-    ...directRelativeImports('hermes-a2a-analysis-bridge.mjs'),
-  ]) {
+  const entries = deriveHandlerCompatEntryFilenames([testDir]);
+  assert.ok(entries.includes('piri-a2a-analysis-bridge.mjs'), JSON.stringify(entries));
+  for (const required of entries.flatMap((entry) => directRelativeImports(entry))) {
+    if (HANDLER_COMPAT_ENTRY_FILENAMES.includes(required)) continue;
     assert.ok(supportFiles.includes(required), `${required} missing from derived support list ${JSON.stringify(supportFiles)}`);
   }
   assert.ok(supportFiles.includes('lib/patch-pr-metadata.mjs'));
@@ -1178,6 +1214,150 @@ test('deriveHandlerSupportFilenames follows the closure per root and skips impor
   } finally {
     rmSync(repoScripts, { recursive: true, force: true });
     rmSync(deployedScripts, { recursive: true, force: true });
+  }
+});
+
+// #2621 review: pin the current reach of the text scan. Followed forms fail
+// closed (a match adds a requirement); the rest fail open (not followed).
+test('siblingScriptSpecifiers reads string-literal new URL(<relative .mjs>, import.meta.url) only (#2621)', () => {
+  const followed = [
+    ['const A = fileURLToPath(new URL("./a-bridge.mjs", import.meta.url));', './a-bridge.mjs'],
+    ["const B = new URL( './lib/b.mjs' , import.meta.url );", './lib/b.mjs'],
+    ["const C = new URL('../c.mjs', import.meta.url);", '../c.mjs'],
+    // Text scan, not a parser: a commented-out launch still counts.
+    ["// const D = new URL('./commented.mjs', import.meta.url);", './commented.mjs'],
+    ["/* new URL('./block-commented.mjs', import.meta.url) */", './block-commented.mjs'],
+    // Same pattern, treated like a launch although the file must exist at runtime.
+    ["const mod = await import(new URL('./dynamic.mjs', import.meta.url));", './dynamic.mjs'],
+    ["const worker = new Worker(new URL('./worker-thread.mjs', import.meta.url));", './worker-thread.mjs'],
+  ];
+  const notFollowed = [
+    "const dir = new URL('.', import.meta.url);",
+    "const data = new URL('./schema.json', import.meta.url);",
+    "const remote = new URL('./d.mjs', 'https://example.invalid/');",
+    'const templated = new URL(`./${name}.mjs`, import.meta.url);',
+    'const plainTemplate = new URL(`./plain-template.mjs`, import.meta.url);',
+    "const cjs = new URL('./sibling.cjs', import.meta.url);",
+    "const js = new URL('./sibling.js', import.meta.url);",
+    "const bare = new URL('e.mjs', import.meta.url);",
+    "const joined = join(dirname(fileURLToPath(import.meta.url)), 'joined.mjs');",
+  ];
+  for (const [line, specifier] of followed) assert.deepEqual(siblingScriptSpecifiers(line), [specifier], line);
+  for (const line of notFollowed) assert.deepEqual(siblingScriptSpecifiers(line), [], line);
+  assert.deepEqual(
+    siblingScriptSpecifiers([...followed.map(([line]) => line), ...notFollowed].join('\n')),
+    followed.map(([, specifier]) => specifier),
+  );
+});
+
+// #2621 review: a file reached by both kinds of edge must count for both,
+// whichever edge reaches it first. The core order fixes the visit order: the
+// handler is scanned before the hermes bridge.
+test('a file reached by a launch and by an import is a support module and an entry in either order (#2621)', () => {
+  const launch = "const S = new URL('./shared.mjs', import.meta.url);\n";
+  const importLine = "import { s } from './shared.mjs';\n";
+  for (const [order, handlerText, hermesText] of [
+    ['launch first, import later', launch, importLine],
+    ['import first, launch later', importLine, launch],
+  ]) {
+    const scripts = mkdtempSync(join(tmpdir(), 'handler-edge-order-'));
+    try {
+      mkdirSync(join(scripts, 'lib'));
+      writeFileSync(join(scripts, 'a2a-task-handler.mjs'), handlerText);
+      writeFileSync(join(scripts, 'hermes-a2a-analysis-bridge.mjs'), hermesText);
+      writeFileSync(join(scripts, 'shared.mjs'), "import { d } from './lib/shared-dep.mjs';\n");
+      writeFileSync(join(scripts, 'lib', 'shared-dep.mjs'), 'export const d = 1;\n');
+      assert.deepEqual(deriveHandlerSupportFilenames([scripts]), ['lib/shared-dep.mjs', 'shared.mjs'], order);
+      assert.ok(deriveHandlerCompatEntryFilenames([scripts]).includes('shared.mjs'), order);
+    } finally {
+      rmSync(scripts, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a bridge the handler launches is an entry and its imports join the closure; the hermes core stays covered (#2621)', () => {
+  const scripts = mkdtempSync(join(tmpdir(), 'handler-launch-'));
+  try {
+    mkdirSync(join(scripts, 'lib'));
+    writeFileSync(join(scripts, 'a2a-task-handler.mjs'), [
+      "import { p } from './worker-model-policy.mjs';",
+      'export const DEFAULT_BRIDGE = fileURLToPath(new URL("./piri-a2a-analysis-bridge.mjs", import.meta.url));',
+      "const absent = new URL('./absent-a2a-analysis-bridge.mjs', import.meta.url);",
+    ].join('\n'));
+    writeFileSync(join(scripts, 'worker-model-policy.mjs'), 'export const p = 1;\n');
+    writeFileSync(join(scripts, 'piri-a2a-analysis-bridge.mjs'), [
+      "import { u } from './lib/utf8-byte-budget.mjs';",
+      "import { m } from './lib/bridge-only-not-written.mjs';",
+      "const nested = new URL('./lib/nested-launcher.mjs', import.meta.url);",
+    ].join('\n'));
+    writeFileSync(join(scripts, 'lib', 'utf8-byte-budget.mjs'), 'export const u = 1;\n');
+    writeFileSync(join(scripts, 'lib', 'nested-launcher.mjs'), "import { n } from '../nested-only.mjs';\n");
+    writeFileSync(join(scripts, 'nested-only.mjs'), 'export const n = 1;\n');
+    writeFileSync(join(scripts, 'hermes-a2a-analysis-bridge.mjs'), "import { t } from './finalizer-tool-policy.mjs';\n");
+    writeFileSync(join(scripts, 'claude-a2a-analysis-bridge.mjs'), "import { c } from './lib/claude-only.mjs';\n");
+
+    assert.deepEqual(deriveHandlerCompatEntryFilenames([scripts]), [
+      'a2a-task-handler.mjs',
+      'absent-a2a-analysis-bridge.mjs',
+      'hermes-a2a-analysis-bridge.mjs',
+      'lib/nested-launcher.mjs',
+      'piri-a2a-analysis-bridge.mjs',
+    ]);
+    const support = deriveHandlerSupportFilenames([scripts]);
+    assert.deepEqual(support, [
+      'finalizer-tool-policy.mjs', // the hermes core entry, which the handler does not launch
+      'lib/bridge-only-not-written.mjs', // missing, kept so the guard reports it
+      'lib/utf8-byte-budget.mjs',
+      'nested-only.mjs', // launches are followed transitively
+      'worker-model-policy.mjs',
+    ]);
+    // A bridge that nothing launches adds nothing, whatever its name.
+    assert.equal(support.includes('lib/claude-only.mjs'), false);
+    // The Dockerfile check names the bridge-only module when handlers/ lacks it.
+    const dockerfile = support
+      .filter((file) => file !== 'lib/bridge-only-not-written.mjs')
+      .map((file) => `RUN cp packages/broker/scripts/${file} ./handlers/${file}`)
+      .join('\n');
+    assert.deepEqual(missingHandlerSupportCopies(dockerfile, support), ['lib/bridge-only-not-written.mjs']);
+    // Without the launch, only imports count and the bridge's modules drop out,
+    // which is all the import-only derivation saw before #2621.
+    writeFileSync(join(scripts, 'a2a-task-handler.mjs'), "import { p } from './worker-model-policy.mjs';\n");
+    assert.deepEqual(deriveHandlerSupportFilenames([scripts]), ['finalizer-tool-policy.mjs', 'worker-model-policy.mjs']);
+  } finally {
+    rmSync(scripts, { recursive: true, force: true });
+  }
+});
+
+// Import-only closure of the given entries, without launch edges: the #2622
+// derivation, recomputed here as the baseline the #2621 result must contain.
+function importOnlyClosure(root, entries) {
+  const seen = new Set(entries);
+  const queue = [...entries];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const specifier of relativeImportSpecifiers(readFileSync(join(root, current), 'utf8'))) {
+      const target = join(dirname(current), specifier).replace(/\\/g, '/');
+      if (target.startsWith('../') || seen.has(target)) continue;
+      seen.add(target);
+      queue.push(target);
+    }
+  }
+  return [...seen].filter((file) => !entries.includes(file)).sort();
+}
+
+test('the repository tree adds the default analysis bridge as an entry and keeps the import-only closure (#2621)', () => {
+  const entries = deriveHandlerCompatEntryFilenames([testDir]);
+  for (const core of HANDLER_COMPAT_ENTRY_FILENAMES) assert.ok(entries.includes(core), JSON.stringify(entries));
+  assert.ok(entries.includes(basename(DEFAULT_ANALYSIS_BRIDGE)), `${basename(DEFAULT_ANALYSIS_BRIDGE)} not derived: ${JSON.stringify(entries)}`);
+  const support = deriveHandlerSupportFilenames([testDir]);
+  const before = importOnlyClosure(testDir, HANDLER_COMPAT_ENTRY_FILENAMES);
+  assert.ok(before.includes('lib/patch-pr-metadata.mjs'), JSON.stringify(before));
+  for (const file of before) assert.ok(support.includes(file), `${file} dropped from ${JSON.stringify(support)}`);
+  for (const entry of entries) {
+    for (const file of importOnlyClosure(testDir, [entry])) {
+      if (HANDLER_COMPAT_ENTRY_FILENAMES.includes(file)) continue;
+      assert.ok(support.includes(file), `${file} (imported from ${entry}) missing from ${JSON.stringify(support)}`);
+    }
   }
 });
 
