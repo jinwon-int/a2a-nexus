@@ -38,7 +38,7 @@
 //   must exist at runtime. None exists in the repo today; a closure file that
 //   adds one should import the file statically or add it to the core list.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 
 /** The fixed core of the entry files; launched entries are derived on top of it. */
@@ -184,7 +184,9 @@ export function deriveHandlerSupportFilenames(roots, coreEntryFilenames = HANDLE
 // leaves that layout is a broken copy: it fails with ERR_MODULE_NOT_FOUND the day
 // a runtime path imports it, and the closure scan above skips such imports. The
 // packer fails on one unless it is listed here, and fails on a listed entry that
-// no longer matches an unresolved import, so the list cannot rot.
+// no longer matches an unresolved import, so the list cannot rot. It also fails
+// when a listed file is in the handlers/ runtime closure, the premise of every
+// entry being that no worker runtime path loads the file.
 //
 // dist/ is accepted as a tree, not checked file by file. The packer ships only the
 // runtime closure of the handler entry and dist/worker.js (#2227), so an operator
@@ -226,34 +228,56 @@ export const ARTIFACT_REPO_ONLY_IMPORTS = Object.freeze([
 
 const ARTIFACT_PAYLOAD_ROOTS = Object.freeze(['scripts', 'handlers']);
 
+// The packer is a repo-side tool, not payload.
+const ARTIFACT_PACKER_FILENAME = 'worker-artifact-pack.mjs';
+
+/**
+ * The files worker-artifact-pack.mjs packs: every *.mjs below the scripts root,
+ * recursively, except *.test.mjs and the packer itself. Sorted root-relative
+ * POSIX paths. The packer and the import check both use this one selection.
+ */
+export function listArtifactPayloadFiles(root) {
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) walk(full);
+      else if (entry.endsWith('.mjs') && !entry.endsWith('.test.mjs')) files.push(relative(root, full).replace(/\\/g, '/'));
+    }
+  };
+  if (existsSync(root)) walk(root);
+  return files.filter((file) => file !== ARTIFACT_PACKER_FILENAME).sort();
+}
+
 function importKey(file, specifier) {
   return `${file}\u0000${specifier}`;
 }
 
 /**
- * Check every relative import of the packed payload against the artifact layout.
- * `payload` is [{ file, source }] with `file` relative to packages/broker/scripts
- * (POSIX separators). An import resolves when, from both scripts/<file> and its
+ * Check every relative import of the payload under the scripts `root` against the
+ * artifact layout. An import resolves when, from both scripts/<file> and its
  * handlers/<file> mirror, it names another packed payload file or a path under
  * dist/. Returns the distinct (file, specifier) pairs checked, the unresolved ones
- * that the exceptions list covers, the rest, and the exceptions that match nothing.
+ * that the exceptions list covers, the rest, the exceptions that match nothing,
+ * the listed files that are in the handlers/ runtime closure, and the accepted
+ * dist/ imports with their artifact path (the packer compares those with the dist
+ * closure it ships). Files and paths are root-relative with POSIX separators.
  */
-export function checkArtifactPayloadImports(payload, exceptions = ARTIFACT_REPO_ONLY_IMPORTS) {
-  const packed = new Set();
-  for (const { file } of payload) {
-    for (const root of ARTIFACT_PAYLOAD_ROOTS) packed.add(posix.join(root, file));
-  }
+export function checkArtifactPayloadImports(root, exceptions = ARTIFACT_REPO_ONLY_IMPORTS) {
+  const files = listArtifactPayloadFiles(root);
+  const packed = new Set(files.flatMap((file) => ARTIFACT_PAYLOAD_ROOTS.map((base) => posix.join(base, file))));
   const listed = new Map(exceptions.map((entry) => [importKey(entry.file, entry.specifier), entry]));
   const matched = new Set();
   const excepted = [];
   const unresolved = [];
+  const distImports = [];
   let checked = 0;
-  for (const { file, source } of payload) {
-    for (const specifier of new Set(relativeImportSpecifiers(source))) {
+  for (const file of files) {
+    for (const specifier of new Set(relativeImportSpecifiers(readText(join(root, file)) ?? ''))) {
       checked += 1;
-      const misses = ARTIFACT_PAYLOAD_ROOTS
-        .map((root) => posix.normalize(posix.join(root, posix.dirname(file), specifier)))
-        .filter((target) => !packed.has(target) && !target.startsWith('dist/'));
+      const targets = ARTIFACT_PAYLOAD_ROOTS.map((base) => posix.normalize(posix.join(base, posix.dirname(file), specifier)));
+      if (targets[0].startsWith('dist/')) distImports.push({ file, specifier, target: targets[0] });
+      const misses = targets.filter((target) => !packed.has(target) && !target.startsWith('dist/'));
       if (misses.length === 0) continue;
       const key = importKey(file, specifier);
       if (listed.has(key)) {
@@ -267,5 +291,10 @@ export function checkArtifactPayloadImports(payload, exceptions = ARTIFACT_REPO_
   const stale = exceptions
     .filter((entry) => !matched.has(importKey(entry.file, entry.specifier)))
     .map(({ file, specifier }) => ({ file, specifier }));
-  return { checked, excepted, unresolved, stale };
+  // The premise of every exception: no worker runtime path loads the file. The
+  // runtime closure is the entry files (core and launched) plus everything they
+  // import, so a file that imports a listed one brings it in with itself.
+  const runtime = new Set([...deriveHandlerCompatEntryFilenames([root]), ...deriveHandlerSupportFilenames([root])]);
+  const inRuntimeClosure = [...new Set(exceptions.map(({ file }) => file))].filter((file) => runtime.has(file)).sort();
+  return { checked, excepted, unresolved, stale, inRuntimeClosure, distImports };
 }
