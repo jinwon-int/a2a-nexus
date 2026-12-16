@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { classifyLaneEvidence } from '../../../scripts/a2ad-finalizer-gate.mjs';
 import {
   classifyEvidenceBundle,
   classifyEvidenceRecord,
@@ -444,4 +445,154 @@ test('#2393 an unmarked blocked analysis is not a worker opinion and leaves the 
   assert.equal(report.ok, false);
   assert.deepEqual(report.completion, { marked: 0, unmarked: 1, legacy: 0, scoredDenominator: 0, redispatchCandidates: ['task-blocked'] });
   assert.match(renderMarkdownReport(report), /unmarked=1 \(excluded from scoredDenominator=0\); redispatchCandidates=task-blocked/);
+});
+
+// ─── #2651 parity with the finalizer gate's bridge failure rule (#2648) ─────
+
+// Gate evidence class -> classifier classification for the bridge failure
+// families; the other classes are out of scope for this check.
+const GATE_TO_CLASSIFIER = {
+  substantive: 'substantive',
+  analysis_bridge_invalid_json: 'analysis_bridge_invalid_json',
+  evidence_contract_failure: 'handler_artifact_failure',
+};
+const PARSED = { marked: true, reason: 'analysis_json_parsed' };
+
+// Broker task record shape, as both tools read it from a task snapshot.
+function laneRecord(id, status, top = {}) {
+  return {
+    id,
+    taskId: id,
+    status,
+    intent: 'analyze',
+    message: 'Review the bridge failure classification change.',
+    assignedWorkerId: 'workerbeta',
+    payload: { parentRoundId: 'round-2651', parentRoundTotal: 1, parentRoundOrder: 1 },
+    ...top,
+  };
+}
+
+// Analysis output with no summary, so the classifier reaches its record-text
+// scan instead of the explicit-recovery shortcut (#982).
+function cleanOutput(extra = {}) {
+  return {
+    analysisStatus: 'done',
+    findings: [
+      'Bug: the regex reads the whole lane record, so a finding that quotes a bridge error drops the lane from quorum; fix by scoping it to bridge-written fields.',
+      'Risk: the round closeout report and the finalizer gate then count different quorum numbers for the same round.',
+    ],
+    risks: ['Risk: operators see two quorum numbers and cannot tell which one the finalizer used.'],
+    recommendations: ['Add a regression test that feeds one record to both tools; rollback is a single revert.'],
+    evidenceRefs: ['scripts/a2ad-finalizer-gate.mjs:1'],
+    ...extra,
+  };
+}
+
+// The model-written fields quote the bridge failure phrases, as a worker does
+// when the diff under review contains them.
+function quotingOutput(extra = {}) {
+  return cleanOutput({
+    findings: [
+      'Bug: the parse test expects "Payload JSON must be an object" and the bridge error "candidate was not valid JSON"; a fix must scope the regex to bridge fields.',
+      'The closeout path matches openclaw_analysis_failed and analysis_bridge_invalid_json by substring, a regression risk.',
+    ],
+    risks: ['Risk: the fixture text "not valid JSON" is matched by substring, so a rename would silently miss it.'],
+    recommendations: ['Keep docker_runner_failed and "without PR/Done/Block evidence" out of test names; add a regression test.'],
+    evidenceRefs: ['scripts/a2ad-finalizer-gate.mjs:1', 'fixture line: "not valid JSON"'],
+    verdict: 'fail: JSON must be an object',
+    lens: 'test-adequacy of the candidate was not valid JSON path',
+    ...extra,
+  });
+}
+
+// The record from the gate's #2648 test (summary, recoverySource and quotes in
+// every model-written field).
+function gate2648Output() {
+  return {
+    analysisStatus: 'done',
+    findings: [
+      'The parse test expects message: "could not parse task Payload JSON: invalid Payload JSON: Payload JSON must be an object".',
+      'A second case asserts the bridge error "candidate was not valid JSON" for a truncated body.',
+    ],
+    risks: ['The fixture text "not valid JSON" is matched by substring, so a rename would silently miss it.'],
+    recommendations: ['Keep the docker_runner_failed and PR/Done/Block evidence wording out of test names.'],
+    summary: 'Reviewed the Payload JSON must be an object path.',
+    analysisSummary: 'not valid JSON handling reviewed',
+    evidenceRefs: ['file.ts:1', 'fixture line: "not valid JSON"'],
+    verdict: 'fail: JSON must be an object',
+    lens: 'test-adequacy of the candidate was not valid JSON path',
+    recoverySource: 'direct_stdout',
+    completion: PARSED,
+  };
+}
+
+const PARITY_CASES = [
+  ['#2648 real shape: parsed lane quoting the phrases in its model-written fields', 'substantive',
+    laneRecord('p-real', 'succeeded', { output: gate2648Output() })],
+  ['parsed lane quoting the phrases in findings, risks and evidenceRefs', 'substantive',
+    laneRecord('p-marked', 'succeeded', { output: quotingOutput({ completion: PARSED }) })],
+  ['unmarked lane quoting the phrases only in model-written fields', 'substantive',
+    laneRecord('p-legacy', 'succeeded', { output: quotingOutput({
+      verdictRaw: 'not valid JSON',
+      headSha: 'quoted: not valid JSON',
+      structured: { keyResults: ['JSON must be an object'], lens: 'not valid JSON' },
+      reviewLineage: { note: 'openclaw_analysis_failed is quoted from the diff' },
+      blockerFindings: ['analysis_bridge_invalid_json is asserted by the test'],
+      nonBlockingFindings: ['fixture says without PR/Done/Block evidence; handler_artifact_failure and missing_evidence too'],
+    }) })],
+  ['GET /tasks/:id shape: quotes in result.output and in result.summary', 'substantive',
+    laneRecord('p-result', 'succeeded', { result: {
+      summary: 'analysis bridge done: the "not valid JSON" path is reviewed',
+      output: quotingOutput({ completion: PARSED }),
+    } })],
+  ['parsed lane, invalid-JSON phrase in error', 'analysis_bridge_invalid_json',
+    laneRecord('p-error', 'succeeded', {
+      output: cleanOutput({ completion: PARSED }),
+      error: { code: 'openclaw_analysis_failed', message: 'Claude output candidate was not valid JSON' },
+    })],
+  ['parsed lane, invalid-JSON code in output.bridgeStatus', 'analysis_bridge_invalid_json',
+    laneRecord('p-bridge-status', 'succeeded', { output: cleanOutput({ completion: PARSED, bridgeStatus: 'analysis_bridge_invalid_json' }) })],
+  ['parsed lane, task message quotes an invalid-JSON phrase', 'substantive',
+    laneRecord('p-msg-parsed', 'succeeded', { message: 'Review the "not valid JSON" handling.', output: cleanOutput({ completion: PARSED }) })],
+  ['legacy lane, task message quotes an invalid-JSON phrase', 'analysis_bridge_invalid_json',
+    laneRecord('p-msg-legacy', 'succeeded', { message: 'Review the "not valid JSON" handling.', output: cleanOutput() })],
+  ['prose_recovered lane, task intent quotes an invalid-JSON phrase', 'analysis_bridge_invalid_json',
+    laneRecord('p-intent-prose', 'succeeded', { intent: 'analyze: not valid JSON', output: cleanOutput({ completion: { marked: true, reason: 'prose_recovered' } }) })],
+  ['contradictory markers, task message quotes an invalid-JSON phrase', 'analysis_bridge_invalid_json',
+    laneRecord('p-contradictory', 'succeeded', {
+      message: 'Review the "not valid JSON" handling.',
+      output: cleanOutput({ completion: PARSED }),
+      error: { code: 'handler_exit_nonzero', details: { completion: { marked: false, reason: 'analysis_blocked' } } },
+    })],
+  ['parsed lane, task message quotes the docker failure code', 'evidence_contract_failure',
+    laneRecord('p-msg-docker', 'succeeded', { message: 'Re-check the docker_runner_failed handling.', output: cleanOutput({ completion: PARSED }) })],
+  ['genuine bridge failure: handler error says the candidate was not valid JSON', 'analysis_bridge_invalid_json',
+    laneRecord('p-bridge-failed', 'failed', { error: {
+      code: 'handler_exit_nonzero',
+      message: 'Claude output candidate was not valid JSON',
+      details: { completion: { marked: false, reason: 'analysis_bridge_invalid_json' } },
+    } })],
+  ['genuine docker runner failure in error.details', 'evidence_contract_failure',
+    laneRecord('p-docker-failed', 'succeeded', {
+      output: cleanOutput(),
+      error: { code: 'handler_exit_nonzero', details: { error: { code: 'docker_runner_failed' } } },
+    })],
+];
+
+test('#2651 parity: the classifier and the finalizer gate classify bridge failures the same way', () => {
+  for (const [name, gateClass, record] of PARITY_CASES) {
+    const gate = classifyLaneEvidence(structuredClone(record));
+    const item = classifyEvidenceRecord(structuredClone(record));
+    assert.equal(gate.evidenceClass, gateClass, `gate: ${name}`);
+    assert.equal(item.classification, GATE_TO_CLASSIFIER[gateClass], `classifier: ${name}`);
+    assert.equal(item.countsAsWorkerOpinion, gate.countsTowardQuorum, `counts: ${name}`);
+  }
+});
+
+test('#2651: --text input has no record fields to drop and is still scanned whole', () => {
+  const text = 'Recommendation: keep the regex. Risk: the bridge said the candidate was not valid JSON. Evidence ref: test and CI logs.';
+  assert.equal(classifyEvidenceText(text).classification, 'analysis_bridge_invalid_json');
+  const result = spawnSync(process.execPath, [script, '--text', text], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).classifications[0].classification, 'analysis_bridge_invalid_json');
 });

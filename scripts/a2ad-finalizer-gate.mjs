@@ -191,6 +191,20 @@ function bridgeParsedAnalysisJson(lane) {
     && completionMarkers(lane).every((marker) => marker.marked);
 }
 
+// Texts the bridge failure classes read (#2648): bridgeText for the
+// evidence-contract class, invalidJsonText (no task intent/message once the
+// bridge parsed strict JSON) for the invalid-JSON class. The evidence
+// classifier behind the round closeout report imports this (#2651).
+function bridgeFailureTexts(lane) {
+  const output = laneOutput(lane);
+  const error = lane.error ?? lane.result?.error ?? {};
+  const bridgeText = bridgeEvidenceText(lane, output, error);
+  const invalidJsonText = bridgeParsedAnalysisJson(lane)
+    ? bridgeEvidenceText(lane, output, error, { taskText: false })
+    : bridgeText;
+  return { bridgeText, invalidJsonText };
+}
+
 function laneRuntime(lane) {
   const output = laneOutput(lane);
   return output.bridgeAdapter || output.harness?.runtime || output.bridgeReportedAdapter || null;
@@ -419,14 +433,11 @@ function classifyLaneEvidence(lane) {
     error,
     message: lane.message,
   });
-  const bridgeText = bridgeEvidenceText(lane, output, error);
   // #2393 marker: once the bridge parsed strict analysis JSON, a task message
   // or intent that quotes an invalid-JSON phrase is not a failure signal, but
   // error and bridge-written output fields still are. The evidence-contract
   // branch gets no such exemption.
-  const invalidJsonText = bridgeParsedAnalysisJson(lane)
-    ? bridgeEvidenceText(lane, output, error, { taskText: false })
-    : bridgeText;
+  const { bridgeText, invalidJsonText } = bridgeFailureTexts(lane);
   const worker = String(workerOf(lane) || '').trim().toLowerCase();
   const statusBucket = classify(lane.status);
   const analysisStatus = String(output.analysisStatus ?? output.status ?? '').trim().toLowerCase();
@@ -1045,6 +1056,7 @@ export {
   laneCompletion,
   laneOutput,
   classifyLaneEvidence,
+  bridgeFailureTexts,
   readTasks,
   targetKey,
   citedEvidenceIds,

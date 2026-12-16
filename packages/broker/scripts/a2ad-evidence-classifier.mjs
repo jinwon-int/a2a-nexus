@@ -10,6 +10,7 @@
  * sends, no GitHub mutation, no live network calls.
  */
 import { readFileSync } from 'node:fs';
+import { bridgeFailureTexts } from '../../../scripts/a2ad-finalizer-gate.mjs';
 import { encodeMarkdownCell } from './lib/markdown-cell.mjs';
 
 const SOURCE_BLOCKED_PATTERNS = [
@@ -156,9 +157,12 @@ function nonSubstantiveClassification(classification, blocker, reasons) {
   };
 }
 
-function classifyEvidenceContractFailure(text) {
+// `bridge` holds the finalizer gate's bridge-failure texts for a task record
+// (#2651); plain text (`--text`, classifyEvidenceText) has no fields to drop
+// and scans the whole text as before.
+function classifyEvidenceContractFailure(text, bridge = {}) {
   const normalized = asText(text).trim();
-  const invalidJson = matchPatternSources(ANALYSIS_BRIDGE_INVALID_JSON_PATTERNS, normalized);
+  const invalidJson = matchPatternSources(ANALYSIS_BRIDGE_INVALID_JSON_PATTERNS, bridge.invalidJsonText ?? normalized);
   if (invalidJson.length) {
     return nonSubstantiveClassification(
       'analysis_bridge_invalid_json',
@@ -195,7 +199,7 @@ function classifyEvidenceContractFailure(text) {
     );
   }
 
-  const handlerArtifactFailure = matchPatternSources(HANDLER_ARTIFACT_FAILURE_PATTERNS, normalized);
+  const handlerArtifactFailure = matchPatternSources(HANDLER_ARTIFACT_FAILURE_PATTERNS, bridge.bridgeText ?? normalized);
   if (handlerArtifactFailure.length) {
     return nonSubstantiveClassification(
       'handler_artifact_failure',
@@ -217,7 +221,7 @@ function hasGithubCommentLedger(value) {
   return Object.values(value).some((item) => hasGithubCommentLedger(item));
 }
 
-export function classifyEvidenceText(text) {
+export function classifyEvidenceText(text, bridge = {}) {
   const normalized = asText(text).trim();
   if (!normalized) {
     return {
@@ -229,7 +233,7 @@ export function classifyEvidenceText(text) {
     };
   }
 
-  const contractFailure = classifyEvidenceContractFailure(normalized);
+  const contractFailure = classifyEvidenceContractFailure(normalized, bridge);
   if (contractFailure) {
     return contractFailure;
   }
@@ -416,8 +420,15 @@ function classifyEvidenceRecordBase(record, index = 0) {
     analysis: record?.analysis,
     error: record?.error,
   }).join('\n');
+  // #2651: the invalid-JSON and handler-artifact families read the finalizer
+  // gate's bridge-failure text (#2648) so the round closeout report and the
+  // gate agree on a lane: task intent/message, error and the bridge-written
+  // output fields only. Model-written output fields, result.summary (it embeds
+  // the model summary) and body/summary/analysis are not read, and a
+  // strict-JSON-parsed lane also drops intent/message from the invalid-JSON scan.
+  const bridge = bridgeFailureTexts(record ?? {});
 
-  const contractFailure = classifyEvidenceContractFailure(text);
+  const contractFailure = classifyEvidenceContractFailure(text, bridge);
   if (contractFailure) {
     return {
       workerId,
@@ -439,7 +450,7 @@ function classifyEvidenceRecordBase(record, index = 0) {
     };
   }
 
-  const classification = classifyEvidenceText(text);
+  const classification = classifyEvidenceText(text, bridge);
   return {
     workerId,
     taskId,
