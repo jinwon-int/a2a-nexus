@@ -27,8 +27,16 @@
 // separately), so its imports do not resolve against handlers/, and requiring
 // them would make the image copy modules into handlers/ that nothing there loads.
 // A bridge that is configured to run from handlers/ belongs in the core list.
-// Other ways to resolve a sibling (join(dirname(...)), a template literal or a
-// variable passed to new URL) are not followed.
+//
+// Limits of the sibling scan:
+// - Not followed: other ways to resolve a sibling (join(dirname(...)), or a
+//   template literal, a variable or a specifier without ./ passed to new URL),
+//   and .js/.cjs siblings.
+// - `import(new URL('./x.mjs', import.meta.url))` and
+//   `new Worker(new URL('./x.mjs', import.meta.url))` match the same pattern and
+//   are treated like a launch, so the file itself counts as optional although it
+//   must exist at runtime. None exists in the repo today; a closure file that
+//   adds one should import the file statically or add it to the core list.
 
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -151,17 +159,19 @@ export function deriveHandlerCompatEntryFilenames(roots, coreEntries = HANDLER_C
 }
 
 /**
- * The transitive closure of relative imports of the entry files (the core and
- * the launched entries), per scripts root, as sorted root-relative paths with
- * the core entries left out. Imports that leave the root (`../dist/...`) are
- * skipped; the dist guards cover them. A file that cannot be read stays in the
- * result, so the caller reports it as missing instead of losing it.
+ * The transitive closure of relative imports of the entry files, per scripts
+ * root, as sorted root-relative paths with the core entries left out.
+ * `coreEntryFilenames` is only the fixed core: the launched entries are derived
+ * on top of it in each root, and their imports are part of the closure.
+ * Imports that leave the root (`../dist/...`) are skipped; the dist guards cover
+ * them. A file that cannot be read stays in the result, so the caller reports it
+ * as missing instead of losing it.
  */
-export function deriveHandlerSupportFilenames(roots, entryFilenames = HANDLER_COMPAT_ENTRY_FILENAMES) {
+export function deriveHandlerSupportFilenames(roots, coreEntryFilenames = HANDLER_COMPAT_ENTRY_FILENAMES) {
   const found = new Set();
   for (const root of uniqueRoots(roots)) {
-    for (const filename of scanHandlerCompatClosure(root, entryFilenames).imported) found.add(filename);
+    for (const filename of scanHandlerCompatClosure(root, coreEntryFilenames).imported) found.add(filename);
   }
-  for (const entry of entryFilenames) found.delete(entry);
+  for (const entry of coreEntryFilenames) found.delete(entry);
   return [...found].sort();
 }

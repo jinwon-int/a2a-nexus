@@ -1217,18 +1217,62 @@ test('deriveHandlerSupportFilenames follows the closure per root and skips impor
   }
 });
 
+// #2621 review: pin the current reach of the text scan. Followed forms fail
+// closed (a match adds a requirement); the rest fail open (not followed).
 test('siblingScriptSpecifiers reads string-literal new URL(<relative .mjs>, import.meta.url) only (#2621)', () => {
-  const source = [
-    'const A = fileURLToPath(new URL("./a-bridge.mjs", import.meta.url));',
-    "const B = new URL( './lib/b.mjs' , import.meta.url );",
-    "const C = new URL('../c.mjs', import.meta.url);",
+  const followed = [
+    ['const A = fileURLToPath(new URL("./a-bridge.mjs", import.meta.url));', './a-bridge.mjs'],
+    ["const B = new URL( './lib/b.mjs' , import.meta.url );", './lib/b.mjs'],
+    ["const C = new URL('../c.mjs', import.meta.url);", '../c.mjs'],
+    // Text scan, not a parser: a commented-out launch still counts.
+    ["// const D = new URL('./commented.mjs', import.meta.url);", './commented.mjs'],
+    ["/* new URL('./block-commented.mjs', import.meta.url) */", './block-commented.mjs'],
+    // Same pattern, treated like a launch although the file must exist at runtime.
+    ["const mod = await import(new URL('./dynamic.mjs', import.meta.url));", './dynamic.mjs'],
+    ["const worker = new Worker(new URL('./worker-thread.mjs', import.meta.url));", './worker-thread.mjs'],
+  ];
+  const notFollowed = [
     "const dir = new URL('.', import.meta.url);",
     "const data = new URL('./schema.json', import.meta.url);",
     "const remote = new URL('./d.mjs', 'https://example.invalid/');",
     'const templated = new URL(`./${name}.mjs`, import.meta.url);',
+    'const plainTemplate = new URL(`./plain-template.mjs`, import.meta.url);',
+    "const cjs = new URL('./sibling.cjs', import.meta.url);",
+    "const js = new URL('./sibling.js', import.meta.url);",
     "const bare = new URL('e.mjs', import.meta.url);",
-  ].join('\n');
-  assert.deepEqual(siblingScriptSpecifiers(source), ['./a-bridge.mjs', './lib/b.mjs', '../c.mjs']);
+    "const joined = join(dirname(fileURLToPath(import.meta.url)), 'joined.mjs');",
+  ];
+  for (const [line, specifier] of followed) assert.deepEqual(siblingScriptSpecifiers(line), [specifier], line);
+  for (const line of notFollowed) assert.deepEqual(siblingScriptSpecifiers(line), [], line);
+  assert.deepEqual(
+    siblingScriptSpecifiers([...followed.map(([line]) => line), ...notFollowed].join('\n')),
+    followed.map(([, specifier]) => specifier),
+  );
+});
+
+// #2621 review: a file reached by both kinds of edge must count for both,
+// whichever edge reaches it first. The core order fixes the visit order: the
+// handler is scanned before the hermes bridge.
+test('a file reached by a launch and by an import is a support module and an entry in either order (#2621)', () => {
+  const launch = "const S = new URL('./shared.mjs', import.meta.url);\n";
+  const importLine = "import { s } from './shared.mjs';\n";
+  for (const [order, handlerText, hermesText] of [
+    ['launch first, import later', launch, importLine],
+    ['import first, launch later', importLine, launch],
+  ]) {
+    const scripts = mkdtempSync(join(tmpdir(), 'handler-edge-order-'));
+    try {
+      mkdirSync(join(scripts, 'lib'));
+      writeFileSync(join(scripts, 'a2a-task-handler.mjs'), handlerText);
+      writeFileSync(join(scripts, 'hermes-a2a-analysis-bridge.mjs'), hermesText);
+      writeFileSync(join(scripts, 'shared.mjs'), "import { d } from './lib/shared-dep.mjs';\n");
+      writeFileSync(join(scripts, 'lib', 'shared-dep.mjs'), 'export const d = 1;\n');
+      assert.deepEqual(deriveHandlerSupportFilenames([scripts]), ['lib/shared-dep.mjs', 'shared.mjs'], order);
+      assert.ok(deriveHandlerCompatEntryFilenames([scripts]).includes('shared.mjs'), order);
+    } finally {
+      rmSync(scripts, { recursive: true, force: true });
+    }
+  }
 });
 
 test('a bridge the handler launches is an entry and its imports join the closure; the hermes core stays covered (#2621)', () => {

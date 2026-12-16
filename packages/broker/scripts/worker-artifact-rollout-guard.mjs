@@ -92,7 +92,7 @@ const distRoot = resolve(
   process.env.DIST_ROOT || (workerRoot ? join(workerRoot, 'dist') : join(brokerRoot, 'dist')),
 );
 
-// Handler support modules: the import closure of the handlers/ entry files (#2622).
+// Handler support modules: the import closure of the handlers/ core and launched entry files (#2622, #2621).
 const HANDLER_SUPPORT_FILENAMES = deriveHandlerSupportFilenames([scriptDir, scriptsRoot]);
 
 function safeBasename(value) {
