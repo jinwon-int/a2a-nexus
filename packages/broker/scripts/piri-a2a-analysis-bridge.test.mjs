@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { __test } from "./piri-a2a-analysis-bridge.mjs";
+import { ENV_WARNING_LINE_RE, __resetEnvWarningsForTest } from "./lib/analysis-source-bundle.mjs";
 
 const BRIDGE = resolve(import.meta.dirname, "piri-a2a-analysis-bridge.mjs");
 
@@ -207,6 +208,40 @@ test("collectSourceBundle prefers inline content over contentRef (#1891)", () =>
 	const bundle = __test.collectSourceBundle(payload, {});
 	assert.equal(bundle.files.length, 1);
 	assert.equal(bundle.files[0].content, "inline wins");
+});
+
+// #2621: the source bundle now comes from the shared lib, so a rejected
+// A2A_PIRI_ANALYSIS_* / A2A_HERMES_ANALYSIS_* limit is reported once on stderr
+// under the piri prefix (name and default only, never the value). The fallback
+// limits are unchanged, and the prompt-budget parse stays silent.
+test("piri source-bundle limit warnings use the piri prefix (#2621)", () => {
+	const original = process.stderr.write;
+	let captured = "";
+	process.stderr.write = (chunk, ...rest) => {
+		captured += String(chunk);
+		const callback = rest.find((arg) => typeof arg === "function");
+		if (callback) callback();
+		return true;
+	};
+	__resetEnvWarningsForTest();
+	let bundle;
+	let prompt;
+	try {
+		bundle = __test.collectSourceBundle({}, { A2A_PIRI_ANALYSIS_MAX_FILES: "junk-files", A2A_HERMES_ANALYSIS_MAX_TREE_ENTRIES: "junk-tree" });
+		prompt = __test.applyPiriPromptBudget("short prompt", { A2A_PIRI_ANALYSIS_MAX_PROMPT_BYTES: "junk-bytes" });
+	} finally {
+		process.stderr.write = original;
+		__resetEnvWarningsForTest();
+	}
+	assert.deepEqual(bundle.limits, { maxFiles: 16, maxFileBytes: 24576, maxTotalBytes: 163840, maxTreeEntries: 80 }, "the fallbacks are unchanged");
+	assert.equal(prompt, "short prompt");
+	const lines = captured.split("\n").filter(Boolean);
+	assert.deepEqual(lines, [
+		"piri-a2a-analysis-bridge: ignoring A2A_PIRI_ANALYSIS_MAX_FILES (not a positive integer); falling back to the default 16",
+		"piri-a2a-analysis-bridge: ignoring A2A_HERMES_ANALYSIS_MAX_TREE_ENTRIES (not a positive integer); falling back to the default 80",
+	]);
+	for (const line of lines) assert.match(line, ENV_WARNING_LINE_RE, "the task handler recognises the line");
+	assert.equal(captured.includes("junk-"), false, "the value is never printed");
 });
 
 test("unreadable contentRef fails closed before any docker invocation (#1891)", () => {
