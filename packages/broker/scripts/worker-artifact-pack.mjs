@@ -29,7 +29,8 @@
 //   node_modules/<npm-package>/              vendored real packages from the repo root node_modules when the worker
 //                                           closure needs them (e.g. zod) — workspace packages take precedence
 //
-// Exit codes: 0 ok · 1 packing failure (e.g. missing dist) · 2 usage error.
+// Exit codes: 0 ok · 1 packing failure (e.g. missing dist, or a packed file's
+// relative import that does not resolve inside the artifact, #2653) · 2 usage error.
 // The JSON summary on stdout lists packed workspaces and any EXTERNAL (npm)
 // bare imports found — external deps are reported, never guessed: pre-seed
 // them in the artifact's node_modules yourself if a payload file needs one.
@@ -39,6 +40,7 @@ import { join, relative, resolve, dirname } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { cpSync } from 'node:fs';
+import { checkArtifactPayloadImports } from './lib/handler-compat-files.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const VERBOSE = process.argv.includes('--verbose');
@@ -213,6 +215,26 @@ for (const file of listJsFiles(payloadSourceDir)) {
 }
 payloadFiles.sort();
 
+// Every relative import of a packed file must resolve inside the artifact
+// (#2653): checked before anything is written, in --check too. The listed
+// repo-only exceptions live in lib/handler-compat-files.mjs.
+const importCheck = checkArtifactPayloadImports(payloadFiles.map((src) => ({
+  file: relative(payloadSourceDir, src).replace(/\\/g, '/'),
+  source: readFileSync(src, 'utf8'),
+})));
+if (importCheck.unresolved.length > 0 || importCheck.stale.length > 0) {
+  const describe = ({ file, specifier }) => `${file} → ${specifier}`;
+  const problems = [
+    ...importCheck.unresolved.map((entry) => `${describe(entry)} (artifact-relative target ${entry.resolvesTo})`),
+    ...importCheck.stale.map((entry) => `${describe(entry)} (listed exception, no longer an unresolved import)`),
+  ];
+  fail(`packed payload has relative imports that do not resolve inside the artifact: ${problems.join('; ')}`, {
+    unresolvedImports: importCheck.unresolved,
+    staleExceptions: importCheck.stale,
+    hint: 'files are relative to packages/broker/scripts. Import only packed payload files or ../dist/…, or add a reasoned entry to ARTIFACT_REPO_ONLY_IMPORTS in lib/handler-compat-files.mjs for a repo-only tool; delete a stale entry (#2653)',
+  });
+}
+
 for (const src of payloadFiles) {
   const rel = relative(payloadSourceDir, src);
   writeFile(src, join(artifactRoot, 'scripts', rel));
@@ -360,6 +382,10 @@ const summary = {
   packedWorkspaces: [...packed].sort(),
   vendoredNpmDeps: [...vendored].sort(),
   externalDeps: [...externalDeps].sort(),
+  importCheck: {
+    checkedImports: importCheck.checked,
+    repoOnlyExceptions: importCheck.excepted.map(({ file, specifier }) => `${file} → ${specifier}`),
+  },
   verify: `A2A_WORKER_ROOT=${artifactRoot} node ${join(payloadSourceDir, 'worker-artifact-rollout-guard.mjs')} --deployed`,
 };
 process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
