@@ -9,7 +9,8 @@
  * Both the danso and the piri bridge import this module (piri since #2621,
  * which removed its private copy); analysis-source-bundle.test.mjs pins the
  * observable behavior with fixture snapshots recorded from that former piri
- * copy.
+ * copy. A change to this module changes the danso bridge, the piri bridge and
+ * the task handler (which imports ENV_WARNING_LINE_RE) together.
  */
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";

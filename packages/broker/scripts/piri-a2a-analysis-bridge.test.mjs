@@ -210,11 +210,13 @@ test("collectSourceBundle prefers inline content over contentRef (#1891)", () =>
 	assert.equal(bundle.files[0].content, "inline wins");
 });
 
-// #2621: the source bundle now comes from the shared lib, so a rejected
-// A2A_PIRI_ANALYSIS_* / A2A_HERMES_ANALYSIS_* limit is reported once on stderr
-// under the piri prefix (name and default only, never the value). The fallback
-// limits are unchanged, and the prompt-budget parse stays silent.
-test("piri source-bundle limit warnings use the piri prefix (#2621)", () => {
+const PIRI_DEFAULT_LIMITS = Object.freeze({ maxFiles: 16, maxFileBytes: 24576, maxTotalBytes: 163840, maxTreeEntries: 80 });
+
+/**
+ * Run `fn` with process.stderr.write captured. The lib's warn-once set is a
+ * module global, so it is re-armed before and after each capture.
+ */
+function captureEnvWarnings(fn) {
 	const original = process.stderr.write;
 	let captured = "";
 	process.stderr.write = (chunk, ...rest) => {
@@ -224,24 +226,72 @@ test("piri source-bundle limit warnings use the piri prefix (#2621)", () => {
 		return true;
 	};
 	__resetEnvWarningsForTest();
-	let bundle;
-	let prompt;
 	try {
-		bundle = __test.collectSourceBundle({}, { A2A_PIRI_ANALYSIS_MAX_FILES: "junk-files", A2A_HERMES_ANALYSIS_MAX_TREE_ENTRIES: "junk-tree" });
-		prompt = __test.applyPiriPromptBudget("short prompt", { A2A_PIRI_ANALYSIS_MAX_PROMPT_BYTES: "junk-bytes" });
+		return { value: fn(), captured, lines: () => captured.split("\n").filter(Boolean) };
 	} finally {
 		process.stderr.write = original;
 		__resetEnvWarningsForTest();
 	}
-	assert.deepEqual(bundle.limits, { maxFiles: 16, maxFileBytes: 24576, maxTotalBytes: 163840, maxTreeEntries: 80 }, "the fallbacks are unchanged");
-	assert.equal(prompt, "short prompt");
-	const lines = captured.split("\n").filter(Boolean);
+}
+
+// #2621: the source bundle now comes from the shared lib, so a rejected
+// A2A_PIRI_ANALYSIS_* / A2A_HERMES_ANALYSIS_* limit is reported once on stderr
+// under the piri prefix (name and default only, never the value). The fallback
+// limits are unchanged, and the prompt-budget parse stays silent.
+test("piri source-bundle limit warnings use the piri prefix (#2621)", () => {
+	const run = captureEnvWarnings(() => ({
+		bundle: __test.collectSourceBundle({}, { A2A_PIRI_ANALYSIS_MAX_FILES: "junk-files", A2A_HERMES_ANALYSIS_MAX_TREE_ENTRIES: "junk-tree" }),
+		prompt: __test.applyPiriPromptBudget("short prompt", { A2A_PIRI_ANALYSIS_MAX_PROMPT_BYTES: "junk-bytes" }),
+	}));
+	assert.deepEqual(run.value.bundle.limits, PIRI_DEFAULT_LIMITS, "the fallbacks are unchanged");
+	assert.equal(run.value.prompt, "short prompt");
+	const lines = run.lines();
 	assert.deepEqual(lines, [
 		"piri-a2a-analysis-bridge: ignoring A2A_PIRI_ANALYSIS_MAX_FILES (not a positive integer); falling back to the default 16",
 		"piri-a2a-analysis-bridge: ignoring A2A_HERMES_ANALYSIS_MAX_TREE_ENTRIES (not a positive integer); falling back to the default 80",
 	]);
 	for (const line of lines) assert.match(line, ENV_WARNING_LINE_RE, "the task handler recognises the line");
-	assert.equal(captured.includes("junk-"), false, "the value is never printed");
+	assert.equal(run.captured.includes("junk-"), false, "the value is never printed");
+});
+
+// #2621 review: the warning is once per env name per process, not per call.
+test("piri limit warnings are printed once per env name across bundle calls (#2621)", () => {
+	const env = { A2A_PIRI_ANALYSIS_MAX_FILES: "junk-files", A2A_PIRI_ANALYSIS_MAX_TOTAL_BYTES: "junk-total" };
+	const run = captureEnvWarnings(() => [__test.collectSourceBundle({}, env), __test.collectSourceBundle({}, env)]);
+	for (const bundle of run.value) assert.deepEqual(bundle.limits, PIRI_DEFAULT_LIMITS);
+	assert.deepEqual(run.lines(), [
+		"piri-a2a-analysis-bridge: ignoring A2A_PIRI_ANALYSIS_MAX_FILES (not a positive integer); falling back to the default 16",
+		"piri-a2a-analysis-bridge: ignoring A2A_PIRI_ANALYSIS_MAX_TOTAL_BYTES (not a positive integer); falling back to the default 163840",
+	]);
+});
+
+// #2621 review: a set A2A_PIRI_ANALYSIS_* value is the one read even when it is
+// junk and a valid A2A_HERMES_ANALYSIS_* value exists (the former `piri || hermes`
+// semantics): the default is used, not the hermes value, and the warning names
+// the piri variable.
+test("a junk piri limit falls back to the default, not to a valid hermes value (#2621)", () => {
+	const run = captureEnvWarnings(() => __test.collectSourceBundle({}, { A2A_PIRI_ANALYSIS_MAX_FILES: "junk", A2A_HERMES_ANALYSIS_MAX_FILES: "5" }));
+	assert.equal(run.value.limits.maxFiles, 16);
+	assert.deepEqual(run.lines(), [
+		"piri-a2a-analysis-bridge: ignoring A2A_PIRI_ANALYSIS_MAX_FILES (not a positive integer); falling back to the default 16",
+	]);
+});
+
+// #2621 review: a junk A2A_PIRI_ANALYSIS_MAX_PROMPT_BYTES keeps the 96 KiB
+// default budget (and stays silent): a prompt one byte over it is cut to exactly
+// 96 KiB including the truncation note; a prompt at the limit is untouched.
+test("a junk A2A_PIRI_ANALYSIS_MAX_PROMPT_BYTES keeps the 96 KiB prompt budget (#2621)", () => {
+	const env = { A2A_PIRI_ANALYSIS_MAX_PROMPT_BYTES: "junk" };
+	const maxBytes = 96 * 1024;
+	const run = captureEnvWarnings(() => ({
+		over: __test.applyPiriPromptBudget("x".repeat(maxBytes + 1), env),
+		atLimit: __test.applyPiriPromptBudget("x".repeat(maxBytes), env),
+	}));
+	const note = `\n\n[truncated by piri-a2a-analysis-bridge prompt budget: originalBytes=${maxBytes + 1} maxBytes=${maxBytes}.]`;
+	assert.equal(Buffer.byteLength(run.value.over, "utf8"), maxBytes);
+	assert.equal(run.value.over, `${"x".repeat(maxBytes - note.length)}${note}`);
+	assert.equal(run.value.atLimit, "x".repeat(maxBytes));
+	assert.equal(run.captured, "", "the prompt-budget parse passes no env name, so it stays silent");
 });
 
 test("unreadable contentRef fails closed before any docker invocation (#1891)", () => {

@@ -34,6 +34,15 @@ function withRepo(fn) {
 		writeFileSync(join(repo, "package.json"), '{"name":"x"}\n', "utf8");
 		writeFileSync(join(repo, "src", "a.mjs"), "export const a = 1;\n", "utf8");
 		writeFileSync(join(repo, "src", "nested", "b.mjs"), `export const b = "${"한".repeat(4000)}";\n`, "utf8");
+		// tree/: walk order .git (ignored), a.txt, b/, b/c.txt, d.txt, node_modules (ignored).
+		mkdirSync(join(repo, "tree", "b"), { recursive: true });
+		mkdirSync(join(repo, "tree", "node_modules"), { recursive: true });
+		mkdirSync(join(repo, "tree", ".git"), { recursive: true });
+		writeFileSync(join(repo, "tree", "a.txt"), "a\n", "utf8");
+		writeFileSync(join(repo, "tree", "b", "c.txt"), "c\n", "utf8");
+		writeFileSync(join(repo, "tree", "d.txt"), "d\n", "utf8");
+		writeFileSync(join(repo, "tree", "node_modules", "dep.js"), "dep\n", "utf8");
+		writeFileSync(join(repo, "tree", ".git", "HEAD"), "ref\n", "utf8");
 		const payloadDir = join(dir, "payload");
 		mkdirSync(join(payloadDir, "payload-files"), { recursive: true });
 		const detached = join(payloadDir, "payload-files", "big.txt");
@@ -72,7 +81,34 @@ test("payload parsing keeps the recorded piri behavior", () => {
 	assert.equal(payloadFromStructuredEnv({}), undefined);
 });
 
-// Fixture snapshot of the withRepo() files as the bundle reports them.
+/**
+ * Run `fn` from a fresh temporary cwd: resolveRepoRoot falls back to a cwd
+ * whose basename equals the repo name, so the caller's directory name must not
+ * leak into the recorded bundles.
+ */
+function inFreshCwd(fn) {
+	const previous = process.cwd();
+	const cwd = mkdtempSync(join(tmpdir(), "analysis-source-bundle-cwd-"));
+	process.chdir(cwd);
+	try {
+		return fn();
+	} finally {
+		process.chdir(previous);
+		rmSync(cwd, { recursive: true, force: true });
+	}
+}
+
+// Fixture snapshots (#2621) of the withRepo() files as the bundle reports them.
+// They were recorded by running the piri bridge's former private copy (base
+// 6baccf67, before #2621 moved piri onto this module) on the inputs below; this
+// module returned the same values under both prefixes. They pin the behavior
+// of that base INCLUDING known quirks that are not a spec, so a future fix may
+// update them deliberately:
+// - totalBytes counts the byte cap, not the bytes a UTF-8-boundary cut kept
+//   ("totalBytes counts the cap" case);
+// - directory entries consume the walkTree budget ("maxTreeEntries" case);
+// - an embedded-only payload that names a repo without a repo root still warns
+//   "repo root unavailable" ("embedded + detached contentRef" case).
 const DEFAULT_LIMITS = Object.freeze({ maxFiles: 16, maxFileBytes: 24576, maxTotalBytes: 163840, maxTreeEntries: 80 });
 const README_FILE = Object.freeze({ repo: "o/r", path: "README.md", content: "# readme\n", truncated: false, bytes: 9 });
 const PACKAGE_JSON_FILE = Object.freeze({ repo: "o/r", path: "package.json", content: '{"name":"x"}\n', truncated: false, bytes: 13 });
@@ -82,7 +118,9 @@ function truncatedSrcB(hangulChars) {
 	return { repo: "o/r", path: "src/nested/b.mjs", content: `export const b = "${"한".repeat(hangulChars)}`, truncated: true, bytes: 12021 };
 }
 
-test("collectSourceBundle keeps the recorded piri bundle across repo, tree, embedded, contentRef and limit cases", () => {
+const TREE_A_FILE = Object.freeze({ repo: "o/r", path: "tree/a.txt", content: "a\n", truncated: false, bytes: 2 });
+
+test("collectSourceBundle keeps the recorded piri bundle across repo, tree, embedded, contentRef and limit cases", () => inFreshCwd(() => {
 	withRepo(({ repo, detached, payloadFile }) => {
 		const cases = [
 			{
@@ -139,6 +177,36 @@ test("collectSourceBundle keeps the recorded piri bundle across repo, tree, embe
 					limits: DEFAULT_LIMITS,
 				},
 			},
+			{
+				name: "maxTreeEntries: directory entries consume the walkTree budget",
+				payload: { repo: "o/r", paths: ["tree"] },
+				env: { A2A_ANALYSIS_REPO_ROOT: repo, A2A_PIRI_ANALYSIS_MAX_TREE_ENTRIES: "2" },
+				// The two listed entries are a.txt and b/, so b/c.txt and d.txt are never read.
+				expected: { files: [TREE_A_FILE], warnings: [], limits: { ...DEFAULT_LIMITS, maxTreeEntries: 2 } },
+			},
+			{
+				name: "walkTree skips ignored directories; an explicit path inside one is still read",
+				payload: { repo: "o/r", paths: ["tree", "tree/node_modules/dep.js"] },
+				env: { A2A_ANALYSIS_REPO_ROOT: repo },
+				expected: {
+					files: [
+						TREE_A_FILE,
+						{ repo: "o/r", path: "tree/b/c.txt", content: "c\n", truncated: false, bytes: 2 },
+						{ repo: "o/r", path: "tree/d.txt", content: "d\n", truncated: false, bytes: 2 },
+						{ repo: "o/r", path: "tree/node_modules/dep.js", content: "dep\n", truncated: false, bytes: 4 },
+					],
+					warnings: [],
+					limits: DEFAULT_LIMITS,
+				},
+			},
+			{
+				name: "totalBytes counts the cap, not the UTF-8-cut bytes",
+				payload: { repo: "o/r", paths: ["src/nested/b.mjs", "README.md"] },
+				env: { A2A_ANALYSIS_REPO_ROOT: repo, A2A_PIRI_ANALYSIS_MAX_TOTAL_BYTES: "500" },
+				// b.mjs is cut to 498 bytes but counts as 500, so README.md is never
+				// read (an ASCII file cut at the cap would leave 2 bytes for it).
+				expected: { files: [truncatedSrcB(160)], warnings: [], limits: { ...DEFAULT_LIMITS, maxTotalBytes: 500 } },
+			},
 		];
 		for (const { name, payload, env, expected } of cases) {
 			for (const [prefix, prefixedEnv] of [["A2A_PIRI_ANALYSIS", env], ["A2A_DANSO_ANALYSIS", asDansoEnv(env)]]) {
@@ -146,17 +214,25 @@ test("collectSourceBundle keeps the recorded piri bundle across repo, tree, embe
 			}
 		}
 	});
-});
+}));
 
 test("contentRef failures stay fail-closed for every bridge prefix", () => {
 	withRepo(({ dir, payloadFile }) => {
 		const outside = join(dir, "outside.txt");
 		writeFileSync(outside, "secret-ish", "utf8");
 		const payload = { sourceBundle: { files: [{ path: "x.txt", contentRef: { path: outside } }] } };
-		const env = { A2A_ANALYSIS_PAYLOAD_FILE: payloadFile };
-		assert.throws(() => collectSourceBundle(payload, env, { prefix: "A2A_PIRI_ANALYSIS" }), /escapes the payload directory/);
-		assert.throws(() => collectSourceBundle(payload, env, { prefix: "A2A_DANSO_ANALYSIS" }), /escapes the payload directory/);
-		assert.throws(() => collectSourceBundle(payload, {}, { prefix: "A2A_DANSO_ANALYSIS" }), /requires the payload-file carrier/);
+		for (const prefix of ["A2A_PIRI_ANALYSIS", "A2A_DANSO_ANALYSIS"]) {
+			assert.throws(
+				() => collectSourceBundle(payload, { A2A_ANALYSIS_PAYLOAD_FILE: payloadFile }, { prefix }),
+				{ message: `contentRef path escapes the payload directory: ${outside}` },
+				prefix,
+			);
+			assert.throws(
+				() => collectSourceBundle(payload, {}, { prefix }),
+				{ message: `contentRef ${outside} requires the payload-file carrier (A2A_ANALYSIS_PAYLOAD_FILE)` },
+				prefix,
+			);
+		}
 	});
 });
 
