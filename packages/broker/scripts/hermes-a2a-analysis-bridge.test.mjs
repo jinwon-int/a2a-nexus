@@ -2007,3 +2007,97 @@ test("Hermes bridge keeps object list items and reports contractViolations inste
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+// #2621 P4a: hermes calls the lib parseRepoMap(env, "A2A_HERMES_ANALYSIS")
+// instead of its former private copy. Through the real bridge process, pin
+// that the hermes-prefixed repo-map/root names still pick the source root and
+// that the generic A2A_ANALYSIS_* names still win when both are set (the
+// pre-move precedence). Each env set reads one probe file; the returned
+// prompts are what Hermes would have received.
+const REPO_PREFIX_PROBE_REPO = "example-org/prefix-probe";
+const HERMES_ROOT_MARKER = "HERMES_PREFIX_ROOT_MARKER";
+const GENERIC_ROOT_MARKER = "GENERIC_ROOT_MARKER";
+
+function repoPrefixProbePrompts(envSets) {
+  const tempDir = mkdtempSync(join(tmpdir(), "hermes-a2a-bridge-repo-prefix-"));
+  const roots = { hermes: join(tempDir, "hermes-root"), generic: join(tempDir, "generic-root") };
+  const fakeHermesPath = join(tempDir, "fake-hermes.mjs");
+  const promptPath = join(tempDir, "prompt.txt");
+  try {
+    for (const [root, marker] of [[roots.hermes, HERMES_ROOT_MARKER], [roots.generic, GENERIC_ROOT_MARKER]]) {
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "probe.txt"), `${marker}\n`);
+    }
+    writeFileSync(fakeHermesPath, [
+      "#!/usr/bin/env node",
+      "import { writeFileSync } from 'node:fs';",
+      "const args = process.argv.slice(2);",
+      "writeFileSync(process.env.CAPTURE_PROMPT_PATH, args[args.indexOf('-q') + 1]);",
+      "console.log(JSON.stringify({ status: 'done', summary: 's', findings: [], risks: [], recommendations: [], evidenceRefs: [] }));",
+      "",
+    ].join("\n"));
+    chmodSync(fakeHermesPath, 0o755);
+    const message = "Payload JSON:\n" + JSON.stringify({ mode: "analysis-only", noLive: true, sourceOnly: true, repo: REPO_PREFIX_PROBE_REPO, paths: ["probe.txt"] });
+    return envSets.map((makeEnv) => {
+      const env = { ...process.env, HERMES_BIN: fakeHermesPath, CAPTURE_PROMPT_PATH: promptPath };
+      for (const key of Object.keys(env)) if (key.startsWith("A2A_ANALYSIS_") || key.startsWith("A2A_HERMES_ANALYSIS_")) delete env[key];
+      rmSync(promptPath, { force: true });
+      const repoEnv = makeEnv(roots);
+      const result = spawnSync(process.execPath, openClawArgs(message), { encoding: "utf8", env: { ...env, ...repoEnv } });
+      assert.equal(result.status, 0, result.stderr);
+      const response = JSON.parse(JSON.parse(result.stdout).payloads[0]?.text);
+      assert.equal(response.sourceProjection.canonicalFileCount, 1, `${Object.keys(repoEnv).join("+")} projects the probe file`);
+      const prompt = readFileSync(promptPath, "utf8");
+      assert.ok(prompt.includes(`### ${REPO_PREFIX_PROBE_REPO}:probe.txt`), "the probe file is a source section");
+      return { names: Object.keys(repoEnv).join("+"), prompt };
+    });
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+function assertProbeRoot({ names, prompt }, expected, other) {
+  assert.ok(prompt.includes(expected), `${names} reads the ${expected} root`);
+  assert.ok(!prompt.includes(other), `${names} does not read the ${other} root`);
+}
+
+test("#2621 Hermes bridge reads the source root from the hermes-prefixed repo map or repo root alone", () => {
+  const runs = repoPrefixProbePrompts([
+    (roots) => ({ A2A_HERMES_ANALYSIS_REPO_MAP_JSON: JSON.stringify({ [REPO_PREFIX_PROBE_REPO]: roots.hermes }) }),
+    (roots) => ({ A2A_HERMES_ANALYSIS_REPO_ROOT: roots.hermes }),
+  ]);
+  for (const run of runs) assertProbeRoot(run, HERMES_ROOT_MARKER, GENERIC_ROOT_MARKER);
+});
+
+test("#2621 Hermes bridge lets the generic A2A_ANALYSIS_ repo map and repo root win over the hermes-prefixed ones", () => {
+  const runs = repoPrefixProbePrompts([
+    (roots) => ({
+      A2A_HERMES_ANALYSIS_REPO_MAP_JSON: JSON.stringify({ [REPO_PREFIX_PROBE_REPO]: roots.hermes }),
+      A2A_ANALYSIS_REPO_MAP_JSON: JSON.stringify({ [REPO_PREFIX_PROBE_REPO]: roots.generic }),
+    }),
+    (roots) => ({ A2A_HERMES_ANALYSIS_REPO_ROOT: roots.hermes, A2A_ANALYSIS_REPO_ROOT: roots.generic }),
+  ]);
+  for (const run of runs) assertProbeRoot(run, GENERIC_ROOT_MARKER, HERMES_ROOT_MARKER);
+});
+
+// #2621 P4a: the payload/repo/path helpers come from the lib (13 imported;
+// repoFromEvidenceRef only runs inside the lib's collectRepos). A re-added
+// private copy would fork their behavior from danso/piri again unnoticed.
+const SHARED_SOURCE_BUNDLE_HELPERS = [
+  "safeText", "parseJsonObject", "extractBalancedJson", "extractPayload", "parseRepoMap", "toArray", "collectRepos",
+  "collectPathValues", "isSafeRelativePath", "insideRoot", "walkTree", "resolveRepoRoot", "defaultAnalysisPaths",
+];
+
+test("#2621 Hermes bridge declares none of the shared source-bundle helpers and imports them from the lib", () => {
+  const source = readFileSync(bridgePath, "utf8");
+  for (const name of [...SHARED_SOURCE_BUNDLE_HELPERS, "repoFromEvidenceRef"]) {
+    assert.doesNotMatch(source, new RegExp(`^\\s*(?:export\\s+)?(?:async\\s+)?function\\s*\\*?\\s*${name}\\s*\\(`, "m"), `no local function ${name}`);
+    assert.doesNotMatch(source, new RegExp(`^\\s*(?:export\\s+)?(?:const|let|var)\\s+${name}\\s*=`, "m"), `no local binding ${name}`);
+  }
+  const imported = [...source.matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/lib\/analysis-source-bundle\.mjs";/g)]
+    .flatMap((match) => match[1].split(",").map((item) => item.trim()).filter(Boolean));
+  for (const name of SHARED_SOURCE_BUNDLE_HELPERS) {
+    assert.ok(imported.includes(name), `hermes imports ${name} (unaliased) from ./lib/analysis-source-bundle.mjs`);
+    assert.equal(typeof sourceBundleModule[name], "function", `the lib exports ${name}`);
+  }
+});

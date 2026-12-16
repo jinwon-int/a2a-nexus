@@ -299,6 +299,9 @@ export function defaultAnalysisPaths(payload) {
 	const evidenceRefs = toArray(payload.evidenceRefs).map((ref) => String(ref));
 	const text = `${assignment}\n${issues.join("\n")}\n${evidenceRefs.join("\n")}`;
 	const paths = ["package.json", "README.md"];
+	// #1341 and A2AD evidence-comment tasks need the analysis bridge and GitHub
+	// evidence formatting flow, not just generic src tree entries that may exhaust
+	// the prompt budget before reaching the bridge files.
 	if (/1341|evidence[_ -]?comment|analysis[_ -]?bridge|github/i.test(text)) {
 		paths.push(
 			"scripts/hermes-a2a-analysis-bridge.mjs",
@@ -310,6 +313,9 @@ export function defaultAnalysisPaths(payload) {
 			"src/github/types.ts",
 		);
 	}
+	// #1351 terminal_brief_sidecar/orchestration consolidation tasks need the
+	// script inventory tool and representative stage scripts before a worker can
+	// make a safe no-delete consolidation recommendation.
 	if (/1351|scripts[_ -]?inventory|terminal[_ -]?brief[_ -]?sidecar|orchestration[_ -]?intelligence/i.test(text)) {
 		paths.push(
 			"scripts/npm-scripts-inventory.mjs",
@@ -319,6 +325,7 @@ export function defaultAnalysisPaths(payload) {
 			"scripts/orchestration-intelligence-worker-subagent-spawn-authorization-bridge.mjs",
 		);
 	}
+	// #1354 license tasks need the readiness document in addition to package/README.
 	if (/1354|license|public\/stable|public-stable/i.test(text)) {
 		paths.push("docs/public-stable-readiness.md", "LICENSE");
 	}
