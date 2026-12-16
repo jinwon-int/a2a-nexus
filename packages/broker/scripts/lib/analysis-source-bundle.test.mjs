@@ -1,14 +1,14 @@
-// #2295: lib/analysis-source-bundle.mjs is lifted from the piri analysis bridge
-// so the danso bridge does not grow a third private copy. Until the piri bridge
-// is migrated onto the lib, these tests pin the two implementations to the same
-// observable behavior: same payload parsing, same bundle for the same inputs
-// when only the env prefix differs.
+// #2295/#2621: lib/analysis-source-bundle.mjs was lifted from the piri analysis
+// bridge, and both the piri and the danso bridge now import it. The payload and
+// bundle expectations below are fixture snapshots recorded from the former
+// private piri copy, so the shared module keeps that behavior: same payload
+// parsing, and the same bundle for the same inputs whichever bridge env prefix
+// reads the limits.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { __test as piri } from "../piri-a2a-analysis-bridge.mjs";
 import {
 	collectSourceBundle,
 	declaredRequiredCarrierPath,
@@ -34,6 +34,15 @@ function withRepo(fn) {
 		writeFileSync(join(repo, "package.json"), '{"name":"x"}\n', "utf8");
 		writeFileSync(join(repo, "src", "a.mjs"), "export const a = 1;\n", "utf8");
 		writeFileSync(join(repo, "src", "nested", "b.mjs"), `export const b = "${"한".repeat(4000)}";\n`, "utf8");
+		// tree/: walk order .git (ignored), a.txt, b/, b/c.txt, d.txt, node_modules (ignored).
+		mkdirSync(join(repo, "tree", "b"), { recursive: true });
+		mkdirSync(join(repo, "tree", "node_modules"), { recursive: true });
+		mkdirSync(join(repo, "tree", ".git"), { recursive: true });
+		writeFileSync(join(repo, "tree", "a.txt"), "a\n", "utf8");
+		writeFileSync(join(repo, "tree", "b", "c.txt"), "c\n", "utf8");
+		writeFileSync(join(repo, "tree", "d.txt"), "d\n", "utf8");
+		writeFileSync(join(repo, "tree", "node_modules", "dep.js"), "dep\n", "utf8");
+		writeFileSync(join(repo, "tree", ".git", "HEAD"), "ref\n", "utf8");
 		const payloadDir = join(dir, "payload");
 		mkdirSync(join(payloadDir, "payload-files"), { recursive: true });
 		const detached = join(payloadDir, "payload-files", "big.txt");
@@ -54,44 +63,95 @@ function asDansoEnv(env) {
 	]));
 }
 
-test("payload parsing matches the piri bridge", () => {
-	const messages = [
-		'x Payload JSON: {"assignment":"a","repo":"o/r"} trailing',
-		"no payload marker at all",
-		'Payload JSON:\n{"nested":{"s":"} still string {"}}',
-		"A2A_PAYLOAD_CARRIER_REQUIRED=/tmp/p.json rest",
+test("payload parsing keeps the recorded piri behavior", () => {
+	const cases = [
+		['x Payload JSON: {"assignment":"a","repo":"o/r"} trailing', { assignment: "a", repo: "o/r" }, ""],
+		["no payload marker at all", {}, ""],
+		['Payload JSON:\n{"nested":{"s":"} still string {"}}', { nested: { s: "} still string {" } }, ""],
+		["A2A_PAYLOAD_CARRIER_REQUIRED=/tmp/p.json rest", {}, "/tmp/p.json"],
 	];
-	for (const message of messages) {
-		assert.deepEqual(extractPayload(message), piri.extractPayload(message), message);
-		assert.equal(declaredRequiredCarrierPath(message), piri.declaredRequiredCarrierPath(message), message);
+	for (const [message, payload, carrierPath] of cases) {
+		assert.deepEqual(extractPayload(message), payload, message);
+		assert.equal(declaredRequiredCarrierPath(message), carrierPath, message);
 	}
-	assert.throws(() => extractPayload("Payload JSON: [1,2]"), /could not parse task Payload JSON/);
-	assert.throws(() => piri.extractPayload("Payload JSON: [1,2]"), /could not parse task Payload JSON/);
-	assert.equal(payloadFromStructuredEnv({}), piri.payloadFromStructuredEnv({}));
+	assert.throws(
+		() => extractPayload("Payload JSON: [1,2]"),
+		{ message: "could not parse task Payload JSON: invalid Payload JSON: Payload JSON must be an object" },
+	);
+	assert.equal(payloadFromStructuredEnv({}), undefined);
 });
 
-test("collectSourceBundle matches the piri bridge across repo, tree, embedded, contentRef and limit cases", () => {
+/**
+ * Run `fn` from a fresh temporary cwd: resolveRepoRoot falls back to a cwd
+ * whose basename equals the repo name, so the caller's directory name must not
+ * leak into the recorded bundles.
+ */
+function inFreshCwd(fn) {
+	const previous = process.cwd();
+	const cwd = mkdtempSync(join(tmpdir(), "analysis-source-bundle-cwd-"));
+	process.chdir(cwd);
+	try {
+		return fn();
+	} finally {
+		process.chdir(previous);
+		rmSync(cwd, { recursive: true, force: true });
+	}
+}
+
+// Fixture snapshots (#2621) of the withRepo() files as the bundle reports them.
+// They were recorded by running the piri bridge's former private copy (base
+// 6baccf67, before #2621 moved piri onto this module) on the inputs below; this
+// module returned the same values under both prefixes. They pin the behavior
+// of that base INCLUDING known quirks that are not a spec, so a future fix may
+// update them deliberately:
+// - totalBytes counts the byte cap, not the bytes a UTF-8-boundary cut kept
+//   ("totalBytes counts the cap" case);
+// - directory entries consume the walkTree budget ("maxTreeEntries" case);
+// - an embedded-only payload that names a repo without a repo root still warns
+//   "repo root unavailable" ("embedded + detached contentRef" case).
+const DEFAULT_LIMITS = Object.freeze({ maxFiles: 16, maxFileBytes: 24576, maxTotalBytes: 163840, maxTreeEntries: 80 });
+const README_FILE = Object.freeze({ repo: "o/r", path: "README.md", content: "# readme\n", truncated: false, bytes: 9 });
+const PACKAGE_JSON_FILE = Object.freeze({ repo: "o/r", path: "package.json", content: '{"name":"x"}\n', truncated: false, bytes: 13 });
+const SRC_A_FILE = Object.freeze({ repo: "o/r", path: "src/a.mjs", content: "export const a = 1;\n", truncated: false, bytes: 20 });
+/** src/nested/b.mjs (12021 bytes) cut by a byte cap on a UTF-8 boundary (#2005). */
+function truncatedSrcB(hangulChars) {
+	return { repo: "o/r", path: "src/nested/b.mjs", content: `export const b = "${"한".repeat(hangulChars)}`, truncated: true, bytes: 12021 };
+}
+
+const TREE_A_FILE = Object.freeze({ repo: "o/r", path: "tree/a.txt", content: "a\n", truncated: false, bytes: 2 });
+
+test("collectSourceBundle keeps the recorded piri bundle across repo, tree, embedded, contentRef and limit cases", () => inFreshCwd(() => {
 	withRepo(({ repo, detached, payloadFile }) => {
 		const cases = [
 			{
 				name: "default paths from repo root",
 				payload: { repo: "o/r", assignment: "look" },
 				env: { A2A_ANALYSIS_REPO_ROOT: repo },
+				expected: { files: [PACKAGE_JSON_FILE, README_FILE], warnings: [], limits: DEFAULT_LIMITS },
 			},
 			{
 				name: "explicit file + directory walk with byte cap",
 				payload: { repo: "o/r", paths: ["README.md", "src", "../escape", "/abs"] },
 				env: { A2A_ANALYSIS_REPO_ROOT: repo, A2A_PIRI_ANALYSIS_MAX_FILE_BYTES: "500" },
+				expected: {
+					// 18 ASCII bytes + 160 three-byte characters = 498 <= 500.
+					files: [README_FILE, SRC_A_FILE, truncatedSrcB(160)],
+					warnings: ["skipped unsafe path: ../escape", "skipped unsafe path: /abs"],
+					limits: { ...DEFAULT_LIMITS, maxFileBytes: 500 },
+				},
 			},
 			{
 				name: "repo map + bridge-prefixed file limit",
 				payload: { repos: [{ repo: "o/r", paths: ["src"] }], evidenceRefs: ["repo:o/other#1"] },
 				env: { A2A_ANALYSIS_REPO_MAP_JSON: JSON.stringify({ "o/r": repo }), A2A_PIRI_ANALYSIS_MAX_FILES: "1" },
+				expected: { files: [SRC_A_FILE], warnings: ["repo root unavailable for o/other"], limits: { ...DEFAULT_LIMITS, maxFiles: 1 } },
 			},
 			{
 				name: "hermes-family limit fallback",
 				payload: { repo: "o/r", paths: ["src"] },
 				env: { A2A_ANALYSIS_REPO_ROOT: repo, A2A_HERMES_ANALYSIS_MAX_TOTAL_BYTES: "700" },
+				// 700 - 20 (src/a.mjs) = 680 remaining: 18 + 220 * 3 = 678 bytes.
+				expected: { files: [SRC_A_FILE, truncatedSrcB(220)], warnings: [], limits: { ...DEFAULT_LIMITS, maxTotalBytes: 700 } },
 			},
 			{
 				name: "embedded + detached contentRef",
@@ -107,25 +167,72 @@ test("collectSourceBundle matches the piri bridge across repo, tree, embedded, c
 					},
 				},
 				env: { A2A_ANALYSIS_PAYLOAD_FILE: payloadFile },
+				expected: {
+					files: [
+						{ repo: "o/r", path: "inline.txt", content: "inline", truncated: false, bytes: 6 },
+						// 27000 bytes capped at the 24576-byte default: 2730 * 9 + 6.
+						{ repo: "o/r", path: "detached.txt", content: `${"detached ".repeat(2730)}detach`, truncated: true, bytes: 27000 },
+					],
+					warnings: ["skipped unsafe embedded source path: ../bad", "skipped malformed embedded source evidence", "repo root unavailable for o/r"],
+					limits: DEFAULT_LIMITS,
+				},
+			},
+			{
+				name: "maxTreeEntries: directory entries consume the walkTree budget",
+				payload: { repo: "o/r", paths: ["tree"] },
+				env: { A2A_ANALYSIS_REPO_ROOT: repo, A2A_PIRI_ANALYSIS_MAX_TREE_ENTRIES: "2" },
+				// The two listed entries are a.txt and b/, so b/c.txt and d.txt are never read.
+				expected: { files: [TREE_A_FILE], warnings: [], limits: { ...DEFAULT_LIMITS, maxTreeEntries: 2 } },
+			},
+			{
+				name: "walkTree skips ignored directories; an explicit path inside one is still read",
+				payload: { repo: "o/r", paths: ["tree", "tree/node_modules/dep.js"] },
+				env: { A2A_ANALYSIS_REPO_ROOT: repo },
+				expected: {
+					files: [
+						TREE_A_FILE,
+						{ repo: "o/r", path: "tree/b/c.txt", content: "c\n", truncated: false, bytes: 2 },
+						{ repo: "o/r", path: "tree/d.txt", content: "d\n", truncated: false, bytes: 2 },
+						{ repo: "o/r", path: "tree/node_modules/dep.js", content: "dep\n", truncated: false, bytes: 4 },
+					],
+					warnings: [],
+					limits: DEFAULT_LIMITS,
+				},
+			},
+			{
+				name: "totalBytes counts the cap, not the UTF-8-cut bytes",
+				payload: { repo: "o/r", paths: ["src/nested/b.mjs", "README.md"] },
+				env: { A2A_ANALYSIS_REPO_ROOT: repo, A2A_PIRI_ANALYSIS_MAX_TOTAL_BYTES: "500" },
+				// b.mjs is cut to 498 bytes but counts as 500, so README.md is never
+				// read (an ASCII file cut at the cap would leave 2 bytes for it).
+				expected: { files: [truncatedSrcB(160)], warnings: [], limits: { ...DEFAULT_LIMITS, maxTotalBytes: 500 } },
 			},
 		];
-		for (const { name, payload, env } of cases) {
-			const expected = piri.collectSourceBundle(payload, env);
-			const actual = collectSourceBundle(payload, asDansoEnv(env), { prefix: "A2A_DANSO_ANALYSIS" });
-			assert.deepEqual(actual, expected, name);
+		for (const { name, payload, env, expected } of cases) {
+			for (const [prefix, prefixedEnv] of [["A2A_PIRI_ANALYSIS", env], ["A2A_DANSO_ANALYSIS", asDansoEnv(env)]]) {
+				assert.deepEqual(collectSourceBundle(payload, prefixedEnv, { prefix }), expected, `${name} (${prefix})`);
+			}
 		}
 	});
-});
+}));
 
-test("contentRef failures stay fail-closed exactly like the piri bridge", () => {
+test("contentRef failures stay fail-closed for every bridge prefix", () => {
 	withRepo(({ dir, payloadFile }) => {
 		const outside = join(dir, "outside.txt");
 		writeFileSync(outside, "secret-ish", "utf8");
 		const payload = { sourceBundle: { files: [{ path: "x.txt", contentRef: { path: outside } }] } };
-		const env = { A2A_ANALYSIS_PAYLOAD_FILE: payloadFile };
-		assert.throws(() => piri.collectSourceBundle(payload, env), /escapes the payload directory/);
-		assert.throws(() => collectSourceBundle(payload, env, { prefix: "A2A_DANSO_ANALYSIS" }), /escapes the payload directory/);
-		assert.throws(() => collectSourceBundle(payload, {}, { prefix: "A2A_DANSO_ANALYSIS" }), /requires the payload-file carrier/);
+		for (const prefix of ["A2A_PIRI_ANALYSIS", "A2A_DANSO_ANALYSIS"]) {
+			assert.throws(
+				() => collectSourceBundle(payload, { A2A_ANALYSIS_PAYLOAD_FILE: payloadFile }, { prefix }),
+				{ message: `contentRef path escapes the payload directory: ${outside}` },
+				prefix,
+			);
+			assert.throws(
+				() => collectSourceBundle(payload, {}, { prefix }),
+				{ message: `contentRef ${outside} requires the payload-file carrier (A2A_ANALYSIS_PAYLOAD_FILE)` },
+				prefix,
+			);
+		}
 	});
 });
 

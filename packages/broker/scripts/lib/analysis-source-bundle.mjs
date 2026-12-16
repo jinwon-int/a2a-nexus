@@ -2,12 +2,15 @@
  * Read-only analysis payload + source-bundle assembly shared by analysis
  * bridges (jinwon-int/a2a-nexus#2295).
  *
- * The behavior is lifted verbatim from piri-a2a-analysis-bridge.mjs (#1880,
+ * The behavior was lifted verbatim from piri-a2a-analysis-bridge.mjs (#1880,
  * #1891, #2005, #2023 semantics included); the only change is that the
  * bridge-specific env prefix (A2A_PIRI_ANALYSIS_* / A2A_DANSO_ANALYSIS_*) is a
- * parameter instead of a literal. The piri bridge still carries its own copy so
- * the live piri lane is untouched by #2295; analysis-source-bundle.test.mjs
- * pins this module to the piri implementation until piri is migrated onto it.
+ * parameter instead of a literal (the limit env warnings came later, #2533).
+ * Both the danso and the piri bridge import this module (piri since #2621,
+ * which removed its private copy); analysis-source-bundle.test.mjs pins the
+ * observable behavior with fixture snapshots recorded from that former piri
+ * copy. A change to this module changes the danso bridge, the piri bridge and
+ * the task handler (which imports ENV_WARNING_LINE_RE) together.
  */
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
