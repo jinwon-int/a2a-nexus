@@ -752,6 +752,24 @@ contract is enforced in reverse: a conformance test in
 asserts both sides count exactly `substantive` toward quorum — any drift fails
 CI.
 
+The round closeout report (`packages/broker/scripts/round-closeout-report.mjs`)
+classifies lanes with `packages/broker/scripts/a2ad-evidence-classifier.mjs`.
+Since #2651 that classifier imports the gate's field selection and patterns for
+the bridge-failure families (`analysis_bridge_invalid_json`, and
+`handler_artifact_failure` for the gate's `evidence_contract_failure`):
+model-written output fields never trigger them, the task intent/message is
+matched only against the gate's patterns, and the `analysis_json_parsed`
+completion marker exempts it as in the gate. A parity test in
+`a2ad-evidence-classifier.test.mjs` feeds the same records to both tools.
+Other classifier heuristics still differ from the gate: the #982
+explicit-recovery pre-judgment (an output with a summary and string findings
+counts before any text scan), source-projection words matched in the whole
+text, the provider/model regexes, and the `thin` word/marker count. The two
+bridge-failure pattern lists also differ slightly in bridge-written fields
+(the classifier adds `missing_evidence`-style entries; the gate also matches a
+bare `PR/Done/Block evidence`). The test file's `KNOWN_DIFFERENCES` table pins
+these cases, except the provider/model regexes.
+
 ### Completion marker, harness fingerprint and output diversity (#2393 / #2394)
 
 These are report-only additions; the quorum verdict and its reasons do not

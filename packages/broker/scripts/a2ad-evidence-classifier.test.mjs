@@ -506,13 +506,15 @@ function quotingOutput(extra = {}) {
 }
 
 // The record from the gate's #2648 test (summary, recoverySource and quotes in
-// every model-written field).
-function gate2648Output() {
+// every model-written field). With a summary the classifier counts it through
+// its #982 explicit-recovery shortcut, before any text scan; summaryless()
+// sends it through the bridge-failure rule instead.
+function gate2648Output({ truncatedWording = 'for a truncated body' } = {}) {
   return {
     analysisStatus: 'done',
     findings: [
       'The parse test expects message: "could not parse task Payload JSON: invalid Payload JSON: Payload JSON must be an object".',
-      'A second case asserts the bridge error "candidate was not valid JSON" for a truncated body.',
+      `A second case asserts the bridge error "candidate was not valid JSON" ${truncatedWording}.`,
     ],
     risks: ['The fixture text "not valid JSON" is matched by substring, so a rename would silently miss it.'],
     recommendations: ['Keep the docker_runner_failed and PR/Done/Block evidence wording out of test names.'],
@@ -526,12 +528,50 @@ function gate2648Output() {
   };
 }
 
+function summaryless(output) {
+  const { summary, analysisSummary, ...rest } = output;
+  return rest;
+}
+
+// The summaryless #2648 record with "truncated" reworded and one more
+// recommendation, so the classifier's source-projection words and thin
+// marker count (both pinned in KNOWN_DIFFERENCES) do not decide it.
+function summaryless2648ForParity() {
+  const output = summaryless(gate2648Output({ truncatedWording: 'for a cut-off body' }));
+  return {
+    ...output,
+    recommendations: [...output.recommendations, 'Risk: a rename slips through CI; add a regression test, rollback is a revert.'],
+  };
+}
+
+// One sample phrase per pattern in the classifier's invalid-JSON and
+// handler-artifact lists, with the gate's class for a parsed lane whose task
+// message quotes it: the task text is matched only against the gate's own
+// patterns, and the marker exempts it from the invalid-JSON one.
+const TASK_MESSAGE_PHRASES = [
+  ['openclaw_analysis_failed', 'analysis_bridge_invalid_json', 'substantive'],
+  ['analysis_bridge_invalid_json', 'analysis_bridge_invalid_json', 'substantive'],
+  ['Hermes analysis bridge response did not contain valid JSON', 'analysis_bridge_invalid_json', 'substantive'],
+  ['invalid Hermes analysis JSON schema', 'analysis_bridge_invalid_json', 'substantive'],
+  ['Hermes response JSON must be an object', 'analysis_bridge_invalid_json', 'substantive'],
+  ['JSON must be an object', 'analysis_bridge_invalid_json', 'substantive'],
+  ['candidate was not valid JSON', 'analysis_bridge_invalid_json', 'substantive'],
+  ['not valid JSON', 'analysis_bridge_invalid_json', 'substantive'],
+  ['handler_artifact_failure', 'handler_artifact_failure', 'substantive'],
+  ['docker_runner_failed', 'handler_artifact_failure', 'evidence_contract_failure'],
+  ['without PR/Done/Block evidence', 'handler_artifact_failure', 'evidence_contract_failure'],
+  ['canonical evidence is available', 'handler_artifact_failure', 'substantive'],
+  ['missing_evidence', 'handler_artifact_failure', 'substantive'],
+];
+
 const PARITY_CASES = [
   ['#2648 real shape: parsed lane quoting the phrases in its model-written fields', 'substantive',
     laneRecord('p-real', 'succeeded', { output: gate2648Output() })],
+  ['#2648 real shape without summary, so it reaches the bridge-failure rule', 'substantive',
+    laneRecord('p-real-nosummary', 'succeeded', { output: summaryless2648ForParity() })],
   ['parsed lane quoting the phrases in findings, risks and evidenceRefs', 'substantive',
     laneRecord('p-marked', 'succeeded', { output: quotingOutput({ completion: PARSED }) })],
-  ['unmarked lane quoting the phrases only in model-written fields', 'substantive',
+  ['legacy (no marker) lane quoting the phrases only in model-written fields', 'substantive',
     laneRecord('p-legacy', 'succeeded', { output: quotingOutput({
       verdictRaw: 'not valid JSON',
       headSha: 'quoted: not valid JSON',
@@ -577,6 +617,56 @@ const PARITY_CASES = [
       output: cleanOutput(),
       error: { code: 'handler_exit_nonzero', details: { error: { code: 'docker_runner_failed' } } },
     })],
+  ...TASK_MESSAGE_PHRASES.map(([phrase, , gateClass]) => [
+    `parsed lane, task message quotes "${phrase}"`, gateClass,
+    laneRecord('p-msg-phrase', 'succeeded', { message: `Re-check the ${phrase} handling.`, output: cleanOutput({ completion: PARSED }) }),
+  ]),
+];
+
+// Known gate/classifier differences that #2651 leaves in place. Each row pins
+// both classes, so a change on either side has to update this table.
+const KNOWN_DIFFERENCES = [
+  {
+    name: '#982 pre-judgment: summary + string findings + a genuine invalid-JSON failure in error',
+    why: 'the classifier counts an explicit analysis object before any text scan; the gate reads error',
+    gate: 'analysis_bridge_invalid_json',
+    classifier: 'substantive',
+    record: laneRecord('k-982', 'succeeded', {
+      output: { ...cleanOutput({ completion: PARSED }), summary: 'Reviewed the parser fix.' },
+      error: { code: 'openclaw_analysis_failed', message: 'Claude output candidate was not valid JSON' },
+    }),
+  },
+  {
+    name: 'source-projection words: the #2648 record without summary ("truncated body" in a finding)',
+    why: 'the classifier matches source-projection words in the whole text; the gate only for blocked lanes',
+    gate: 'substantive',
+    classifier: 'source_projection_prompt_budget_truncated',
+    record: laneRecord('k-truncated', 'succeeded', { output: summaryless(gate2648Output()) }),
+  },
+  {
+    name: 'thin marker count: the #2648 record without summary and without "truncated"',
+    why: 'the classifier needs enough substantive marker words; the gate has no such count',
+    gate: 'substantive',
+    classifier: 'thin',
+    record: laneRecord('k-thin', 'succeeded', { output: summaryless(gate2648Output({ truncatedWording: 'for a cut-off body' })) }),
+  },
+  {
+    name: 'classifier-only handler-artifact pattern in a bridge-written field',
+    why: 'the classifier list also has missing_evidence, which the gate pattern does not',
+    gate: 'substantive',
+    classifier: 'handler_artifact_failure',
+    record: laneRecord('k-missing-evidence', 'succeeded', { output: cleanOutput({ completion: PARSED }), error: { code: 'missing_evidence' } }),
+  },
+  {
+    name: 'gate-only evidence-contract wording in a bridge-written field',
+    why: 'the gate pattern also matches "PR/Done/Block evidence" without "without"',
+    gate: 'evidence_contract_failure',
+    classifier: 'substantive',
+    record: laneRecord('k-pr-done-block', 'succeeded', {
+      output: cleanOutput({ completion: PARSED }),
+      error: { message: 'runner reported missing PR/Done/Block evidence' },
+    }),
+  },
 ];
 
 test('#2651 parity: the classifier and the finalizer gate classify bridge failures the same way', () => {
@@ -586,6 +676,35 @@ test('#2651 parity: the classifier and the finalizer gate classify bridge failur
     assert.equal(gate.evidenceClass, gateClass, `gate: ${name}`);
     assert.equal(item.classification, GATE_TO_CLASSIFIER[gateClass], `classifier: ${name}`);
     assert.equal(item.countsAsWorkerOpinion, gate.countsTowardQuorum, `counts: ${name}`);
+  }
+});
+
+test('#2651: every task-message sample phrase is one of the classifier patterns', () => {
+  for (const [phrase, family] of TASK_MESSAGE_PHRASES) {
+    assert.equal(classifyEvidenceText(phrase).classification, family, phrase);
+  }
+});
+
+test('#2651 known differences: pinned, not silently excluded', () => {
+  for (const { name, gate: gateClass, classifier, record } of KNOWN_DIFFERENCES) {
+    assert.equal(classifyLaneEvidence(structuredClone(record)).evidenceClass, gateClass, `gate: ${name}`);
+    assert.equal(classifyEvidenceRecord(structuredClone(record)).classification, classifier, `classifier: ${name}`);
+  }
+});
+
+test('#2651: records without lane fields keep the full-text bridge failure scan', () => {
+  const cases = [
+    ['analysis_bridge_invalid_json', { workerId: 'workergamma', body: 'openclaw_analysis_failed: Hermes analysis bridge response did not contain valid JSON' }],
+    ['analysis_bridge_invalid_json', { workerId: 'workergamma', analysis: 'Claude output candidate was not valid JSON' }],
+    ['analysis_bridge_invalid_json', { workerId: 'workergamma', status: 'failed', result: 'Hermes response JSON must be an object' }],
+    ['handler_artifact_failure', { workerId: 'workergamma', summary: 'docker_runner_failed: GitHub patch task completed without PR/Done/Block evidence.' }],
+    ['handler_artifact_failure', { workerId: 'workergamma', status: 'failed', result: { summary: 'handler stopped: missing_evidence' } }],
+    ['analysis_bridge_invalid_json', { workerId: 'workergamma', intent: '', message: '', body: 'Hermes response JSON must be an object' }],
+  ];
+  for (const [expected, record] of cases) {
+    const item = classifyEvidenceRecord(record);
+    assert.equal(item.classification, expected, JSON.stringify(record));
+    assert.equal(item.countsAsWorkerOpinion, false);
   }
 });
 

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import test, { after } from 'node:test';
+import { computeVerdict } from '../../../scripts/a2ad-finalizer-gate.mjs';
 
 // #2386: remove every temp dir this file creates.
 const trackedTempDirs = [];
@@ -38,4 +39,42 @@ test('round closeout report emits per-lane JSON and markdown safely', () => {
   const md = execFileSync(process.execPath, [script, '--round-id', 'r', '--tasks', input, '--markdown', '--out-dir', join(dir, 'out')], { encoding: 'utf8' });
   assert.match(md, /A2A round closeout: r/);
   assert.match(readFileSync(join(dir, 'out', 'closeout.md'), 'utf8'), /\| order \| worker \|/);
+});
+
+// #2651: one snapshot, two tools, one substantive count. Lanes quote bridge
+// failure phrases only in model-written fields (#2648).
+test('#2651 closeout substantive count equals the finalizer gate succeeded count', () => {
+  const dir = trackTempDir(mkdtempSync(join(tmpdir(), 'round-closeout-')));
+  const round = 'r-2651';
+  const lane = (id, order, top) => ({
+    id, status: 'succeeded', intent: 'analyze', message: 'Review the patch.', assignedWorkerId: `w-${order}`,
+    payload: { parentRoundId: round, parentRoundTotal: 3, parentRoundOrder: order }, ...top,
+  });
+  const quoting = (extra = {}) => ({
+    analysisStatus: 'done',
+    findings: [
+      'Bug: the parse test expects "Payload JSON must be an object" and "candidate was not valid JSON"; a fix must scope the regex.',
+      'Risk: the closeout path matches openclaw_analysis_failed by substring, so CI misses a rename.',
+    ],
+    risks: ['Risk: the fixture text "not valid JSON" is matched by substring.'],
+    recommendations: ['Add a regression test; rollback is a single revert.'],
+    evidenceRefs: ['scripts/a2ad-finalizer-gate.mjs:1', 'fixture line: "not valid JSON"'],
+    ...extra,
+  });
+  const tasks = [
+    lane('r-2651-a', 1, { output: quoting({ completion: { marked: true, reason: 'analysis_json_parsed' } }) }),
+    lane('r-2651-b', 2, { output: quoting({ verdictRaw: 'not valid JSON', blockerFindings: ['analysis_bridge_invalid_json is asserted'] }) }),
+    lane('r-2651-c', 3, { status: 'failed', error: {
+      code: 'handler_exit_nonzero',
+      message: 'Claude output candidate was not valid JSON',
+      details: { completion: { marked: false, reason: 'analysis_bridge_invalid_json' } },
+    } }),
+  ];
+  const input = join(dir, 'tasks.json');
+  writeFileSync(input, JSON.stringify({ items: tasks }));
+  const json = JSON.parse(execFileSync(process.execPath, [script, '--round-id', round, '--tasks', input], { encoding: 'utf8' }));
+  const gate = computeVerdict(structuredClone(tasks), { round, quorum: null, perTarget: null, draft: 'r-2651-a r-2651-b' });
+  assert.deepEqual(json.lanes.map((row) => row.evidenceQuality), ['substantive', 'substantive', 'analysis_bridge_invalid_json']);
+  assert.equal(gate.succeeded, 2);
+  assert.equal(json.summary.substantive, gate.succeeded);
 });
