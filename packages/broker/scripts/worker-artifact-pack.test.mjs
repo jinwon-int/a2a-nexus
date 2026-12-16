@@ -371,7 +371,10 @@ test('packer fails when a listed repo-only file enters the handlers/ runtime clo
         assert.deepEqual(summary.unresolvedImports, []);
         assert.deepEqual(summary.staleExceptions, []);
         assert.deepEqual(summary.exceptionsInRuntimeClosure, expected);
-        assert.match(summary.error, new RegExp(`${expected[0].replace(/\./g, '\\.')} \\(listed exception, now in the handlers/ runtime closure\\)`));
+        assert.ok(
+          summary.error.includes(`${expected[0]} (listed exception, now in the handlers/ runtime closure)`),
+          summary.error,
+        );
         assert.equal(existsSync(join(repo, 'artifact')), false);
       }
     } finally {
