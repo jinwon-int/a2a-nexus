@@ -126,6 +126,7 @@ RUN mkdir -p /var/lib/a2a-broker ./handlers ./handlers/lib \
   && cp packages/broker/scripts/lib/analysis-source-bundle.mjs ./handlers/lib/analysis-source-bundle.mjs \
   && cp packages/broker/scripts/lib/analysis-harness-fingerprint.mjs ./handlers/lib/analysis-harness-fingerprint.mjs \
   && cp packages/broker/scripts/lib/patch-pr-metadata.mjs ./handlers/lib/patch-pr-metadata.mjs \
+  && cp packages/broker/scripts/lib/secret-redaction.mjs ./handlers/lib/secret-redaction.mjs \
   && cp packages/broker/scripts/hermes-a2a-analysis-bridge.mjs ./handlers/hermes-a2a-analysis-bridge.mjs \
   && chown -R node:node /app /var/lib/a2a-broker
 USER node

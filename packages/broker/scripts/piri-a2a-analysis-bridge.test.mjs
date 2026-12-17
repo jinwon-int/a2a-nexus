@@ -741,6 +741,26 @@ test("provider failure (piri exit 3) maps to analysis_bridge_provider_failure", 
 	}
 });
 
+// #2621 P3: piri stderr is relayed through the shared redaction.
+test("provider failure stderr is redacted before it is relayed", () => {
+	const dir = mkdtempSync(join(tmpdir(), "piri-bridge-"));
+	const gh = ["ghp", "A".repeat(36)].join("_");
+	try {
+		const docker = makeFakeDocker(dir, { exitCode: 3, stderr: `Request error: 401 token ${gh} Authorization: Bearer leak-me\n` });
+		const configDir = makeConfigDir(dir);
+		const child = runBridge(
+			["agent", "--local", "--message", sampleMessage({}), "--timeout", "30", "--json"],
+			{ A2A_PIRI_DOCKER_BIN: docker, A2A_PIRI_WORK_ROOT: join(dir, "tasks"), A2A_PIRI_CONFIG_DIR: configDir },
+		);
+		assert.equal(child.status, 1);
+		assert.match(child.stderr, /Request error: 401 token \[redacted-token\] Authorization: Bearer \[redacted\]/);
+		assert.equal(child.stderr.includes(gh), false, child.stderr);
+		assert.equal(child.stderr.includes("leak-me"), false, child.stderr);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("other non-zero exits (pre-contract piri exit 1) map to analysis_bridge_internal_error", () => {
 	const dir = mkdtempSync(join(tmpdir(), "piri-bridge-"));
 	try {

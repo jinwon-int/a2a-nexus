@@ -27,6 +27,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { redactSecrets } from "./lib/secret-redaction.mjs";
 import { truncateUtf16Safe } from "./lib/utf8-byte-budget.mjs";
 import { issueLinkLine, parsePatchPrMetadata } from "./lib/patch-pr-metadata.mjs";
 
@@ -42,7 +43,7 @@ const DEFAULT_ACCEPTANCE_TIMEOUT_MS = 120_000;
 const MAX_ACCEPTANCE_NOTE_COMMAND_LENGTH = 200;
 
 function die(message, code = 1) {
-	console.error(message);
+	console.error(redactSecrets(message));
 	process.exit(code);
 }
 
@@ -204,7 +205,8 @@ function buildPiriPatchPrompt(message) {
 }
 
 function bridgeError({ code, message, extra = {}, exitCode = 1 }) {
-	const record = { code, message, bridgeAdapter: "piri", bridgeContractVersion: BRIDGE_CONTRACT_VERSION, ...extra };
+	// #2621 P3: every failure path ends here, carrying piri / git / gh stderr.
+	const record = { code, message: redactSecrets(message), bridgeAdapter: "piri", bridgeContractVersion: BRIDGE_CONTRACT_VERSION, ...extra };
 	process.stderr.write(`A2A_BRIDGE_ERROR=${JSON.stringify(record)}\n`);
 	process.exit(exitCode);
 }

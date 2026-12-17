@@ -242,16 +242,20 @@ function runCodexAdapterFailure(stderrText, stdoutText) {
 }
 
 const CODEX_LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+// #2621 P3: the shared redaction treats a 24+ unit run of one letter as
+// secret-like, so the cut fixtures below pad with "x x x…" (same unit count,
+// no run longer than one letter) to keep exercising the cuts, not redaction.
+const filler = (letter, units) => `${letter} `.repeat(Math.floor(units / 2)) + (units % 2 ? letter : "");
 
 test("#2533 Codex failure excerpt: stderr prefix cut and stdout tail cut never split a surrogate pair", () => {
   // stderr: index 1999 is a high surrogate (prefix cut at 2000).
   // stdout: 2001 units, so the 2000-unit tail would start on a low surrogate.
-  const result = runCodexAdapterFailure(`${"W".repeat(1999)}😀z`, `😀${"s".repeat(1999)}`);
+  const result = runCodexAdapterFailure(`${filler("W", 1999)}😀z`, `😀${filler("s", 1999)}`);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Codex exited with 1/);
   assert.equal(result.stderr.includes("�"), false, "no replacement character from a split pair");
   assert.equal(CODEX_LONE_SURROGATE.test(result.stderr), false);
-  assert.ok(result.stderr.includes(`stderr: ${"W".repeat(1999)}\nstdout: sss`), "stderr backs off one unit; the stdout tail drops the lone low half");
+  assert.ok(result.stderr.includes(`stderr: ${filler("W", 1999)}\nstdout: s s`), "stderr backs off one unit; the stdout tail drops the lone low half");
 });
 
 test("#2533 Codex redactSecrets 4000-unit cap never splits a surrogate pair", () => {
@@ -259,7 +263,7 @@ test("#2533 Codex redactSecrets 4000-unit cap never splits a surrogate pair", ()
   // starts on a high surrogate), so only the cap is exercised: the excerpt is
   // 4016 units, and in "Codex exited with 1: <excerpt>" the 4000-unit cap
   // lands on a high surrogate.
-  const result = runCodexAdapterFailure("W".repeat(1999), "😀".repeat(1500));
+  const result = runCodexAdapterFailure(filler("W", 1999), "😀".repeat(1500));
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Codex exited with 1/);
   assert.equal(result.stderr.includes("�"), false, "no replacement character from a split pair");
@@ -270,9 +274,24 @@ test("#2533 Codex redactSecrets 4000-unit cap never splits a surrogate pair", ()
 
 // #2533 review item 6: an error event with no message is quoted as its JSON,
 // cut to 500 units; the cut must not split a surrogate pair.
+// #2621 P3: the shared bridge rule replaces the former GitHub-token / Bearer /
+// assignment-only rule, so key and bot-token shapes it missed are redacted too.
+test("#2621 P3 Codex failure excerpt uses the shared redaction rule", () => {
+  const sk = ["sk", "proj", "x".repeat(24)].join("-");
+  const tg = ["123456789", "AAHdqTcvCH1vGW-JxfSeofSAs0K5PALDsaw"].join(":");
+  const gh = ["ghp", "A".repeat(36)].join("_");
+  const result = runCodexAdapterFailure(`auth failed key ${sk} bot ${tg} token ${gh}`, "");
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Codex exited with 1/);
+  for (const secret of [sk, "AAHdqTcvCH1vGW-JxfSeofSAs0K5PALDsaw", gh]) {
+    assert.equal(result.stderr.includes(secret), false, `leaked ${secret}: ${result.stderr}`);
+  }
+  assert.match(result.stderr, /auth failed key \[redacted-token\]/);
+});
+
 test("#2533 Codex error-event JSON cut never splits a surrogate pair", () => {
   // '{"type":"error","pad":"' is 23 units; 476 more puts the emoji's high half at 499.
-  const eventLine = JSON.stringify({ type: "error", pad: `${"p".repeat(476)}😀tail` });
+  const eventLine = JSON.stringify({ type: "error", pad: `${filler("p", 476)}😀tail` });
   assert.equal(eventLine.charCodeAt(499) >= 0xd800 && eventLine.charCodeAt(499) <= 0xdbff, true, "fixture straddles the 500-unit cut");
   const result = runCodexAdapterFailure("", `${eventLine}\n`);
   assert.notEqual(result.status, 0);

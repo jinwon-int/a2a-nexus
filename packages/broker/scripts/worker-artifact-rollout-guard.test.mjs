@@ -85,6 +85,8 @@ export function probeObservationState() { return ''; }
 `;
 const analysisHarnessFingerprintSource = `export const HARNESS_FINGERPRINT_VERSION = 'test';\n`;
 const patchPrMetadataSource = `export function normalizePatchTitle(title) { return String(title ?? ''); }\n`;
+// #2621 P3: imported by the in-repo default bridges the handler launches.
+const secretRedactionSource = `export function redactSecrets(value) { return String(value ?? ''); }\n`;
 const analysisSourceBundleSource = `
 export function normalizePromptViewTelemetry() { return undefined; }
 `;
@@ -134,6 +136,8 @@ function makeWorkerRoot({
     compatAnalysisHarnessFingerprint: join(handlers, 'lib', 'analysis-harness-fingerprint.mjs'),
     sourcePatchPrMetadata: join(scripts, 'lib', 'patch-pr-metadata.mjs'),
     compatPatchPrMetadata: join(handlers, 'lib', 'patch-pr-metadata.mjs'),
+    sourceSecretRedaction: join(scripts, 'lib', 'secret-redaction.mjs'),
+    compatSecretRedaction: join(handlers, 'lib', 'secret-redaction.mjs'),
     sourceBridge: join(scripts, 'hermes-a2a-analysis-bridge.mjs'),
     compatBridge: join(handlers, 'hermes-a2a-analysis-bridge.mjs'),
     sourceOnlyBridge: join(scripts, 'source-only-local-analysis-bridge.mjs'),
@@ -167,6 +171,8 @@ function makeWorkerRoot({
   writeFileSync(files.compatAnalysisHarnessFingerprint, analysisHarnessFingerprintSource);
   writeFileSync(files.sourcePatchPrMetadata, patchPrMetadataSource);
   writeFileSync(files.compatPatchPrMetadata, patchPrMetadataSource);
+  writeFileSync(files.sourceSecretRedaction, secretRedactionSource);
+  writeFileSync(files.compatSecretRedaction, secretRedactionSource);
   writeFileSync(files.sourceBridge, 'bridge-ok\n');
   writeFileSync(files.compatBridge, bridgeHandlersContent);
   writeFileSync(files.sourceOnlyBridge, 'source-only-bridge-ok\n');
@@ -1147,6 +1153,7 @@ test('docker check passes on the repository Dockerfile with the support list der
     assert.ok(supportFiles.includes(required), `${required} missing from derived support list ${JSON.stringify(supportFiles)}`);
   }
   assert.ok(supportFiles.includes('lib/patch-pr-metadata.mjs'));
+  assert.ok(supportFiles.includes('lib/secret-redaction.mjs'), 'imported by the launched default bridge (#2621 P3)');
   assert.ok(supportFiles.includes('finalizer-tool-policy.mjs'), 'imported by the hermes bridge entry, not by the handler');
   assert.equal(supportFiles.some((file) => file.startsWith('../') || file.startsWith('dist/')), false);
 });
