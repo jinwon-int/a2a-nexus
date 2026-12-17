@@ -228,7 +228,7 @@ export function isRunnerRepository(repository: string): boolean {
 }
 
 /** True when an unresolved reference could name a runner image (so it must not be ignored). */
-function couldBeRunnerImage(ref: string): boolean {
+export function couldBeRunnerImage(ref: string): boolean {
   const value = normalizeRef(ref);
   return value.startsWith("sha256:") || SHORT_ID.test(value) || isRunnerRepository(value);
 }
@@ -271,7 +271,7 @@ export function resolveRef(ref: string, images: readonly EngineImage[]): string 
 }
 
 /** Times at or before this carry no order: docker's 0001-01-01 "never" and epoch-0 reproducible builds. */
-const CREATED_FLOOR_MS = Date.UTC(1971, 0, 1);
+export const CREATED_FLOOR_MS = Date.UTC(1971, 0, 1);
 
 function effectiveMs(image: Pick<EngineImage, "created" | "lastTagTime">): number {
   const times = [image.created, image.lastTagTime]
@@ -1094,7 +1094,8 @@ export function imagesEnvFiles(flagFiles: readonly string[], envVarFile: string 
 }
 
 const IMAGES_BOOLEAN_FLAGS = new Set(["--apply", "--dry-run", "--builder-cache", "--include-newer"]);
-const IMAGES_VALUE_FLAGS = new Set(["--keep", "--repository", "--keep-rollback", "--keep-newer", "--min-age", "--engine", "--env-dir", "--deploy-record-dir", "--env-file"]);
+// --current / --previous / --min-free select the #2655 rollout mode (runner-image-rollout.ts).
+const IMAGES_VALUE_FLAGS = new Set(["--keep", "--repository", "--keep-rollback", "--keep-newer", "--min-age", "--engine", "--env-dir", "--deploy-record-dir", "--env-file", "--current", "--previous", "--min-free"]);
 
 /**
  * Strict parser for `images` (deletion is involved, so nothing is guessed):
@@ -1184,7 +1185,7 @@ export interface PruneReport {
   ok: boolean;
 }
 
-async function diskSnapshot(engine: RunnerEngine, exec: EngineExec, statfsFn?: StatfsFn): Promise<DiskUsage[]> {
+export async function diskSnapshot(engine: RunnerEngine, exec: EngineExec, statfsFn?: StatfsFn): Promise<DiskUsage[]> {
   const paths = ["/"];
   const root = await engineRootDir(engine, exec);
   if (root) paths.push(root);
@@ -1248,29 +1249,7 @@ export async function pruneRunnerImages(options: PruneOptions): Promise<PruneRep
     report.ok = false;
     return report;
   }
-  const stillCandidates = new Set(recheck.candidates.map((tag) => `${tag.tag}@${tag.id}`));
-  report.removed = [];
-  for (const tag of plan.candidates) {
-    if (!stillCandidates.has(`${tag.tag}@${tag.id}`)) {
-      report.removed.push({ tag: tag.tag, id: tag.id, ok: false, stderr: "skipped: no longer a candidate on re-check" });
-      continue;
-    }
-    // The tag may have been re-pointed (docker load) since: only remove the planned image.
-    const current = await exec(options.engine, ["image", "inspect", "--format", "{{json .Id}}", tag.tag]);
-    let currentId = "";
-    try {
-      currentId = current.code === 0 ? String(JSON.parse(current.stdout.trim())) : "";
-    } catch {
-      currentId = "";
-    }
-    if (currentId !== tag.id) {
-      report.removed.push({ tag: tag.tag, id: tag.id, ok: false, stderr: `skipped: tag now points at ${currentId || "nothing"}` });
-      continue;
-    }
-    // No -f: the engine refuses an image a container still references.
-    const result = await exec(options.engine, ["image", "rm", tag.tag]);
-    report.removed.push({ tag: tag.tag, id: tag.id, ok: result.code === 0, ...(result.code === 0 ? {} : { stderr: result.stderr.trim().slice(0, 300) }) });
-  }
+  report.removed = await removePlannedTags(options.engine, exec, plan.candidates, recheck.candidates);
   if (report.builderCache.command) {
     const result = await exec(options.engine, builderCommand);
     report.builderCache.ok = result.code === 0;
@@ -1279,6 +1258,41 @@ export async function pruneRunnerImages(options: PruneOptions): Promise<PruneRep
   report.disk.after = await diskSnapshot(options.engine, exec, options.statfsFn);
   report.ok = report.removed.every((entry) => entry.ok || entry.stderr?.startsWith("skipped:")) && report.builderCache.ok !== false;
   return report;
+}
+
+/**
+ * Remove planned tags that the re-check still lists (shared with the #2655 rollout mode). Each tag's id is
+ * confirmed right before `image rm` (a tag re-pointed by `docker load` is skipped), and no -f is used: the
+ * engine refuses an image a container still references.
+ */
+export async function removePlannedTags(
+  engine: RunnerEngine,
+  exec: EngineExec,
+  planned: ReadonlyArray<{ tag: string; id: string }>,
+  recheck: ReadonlyArray<{ tag: string; id: string }>,
+): Promise<NonNullable<PruneReport["removed"]>> {
+  const stillCandidates = new Set(recheck.map((tag) => `${tag.tag}@${tag.id}`));
+  const removed: NonNullable<PruneReport["removed"]> = [];
+  for (const tag of planned) {
+    if (!stillCandidates.has(`${tag.tag}@${tag.id}`)) {
+      removed.push({ tag: tag.tag, id: tag.id, ok: false, stderr: "skipped: no longer a candidate on re-check" });
+      continue;
+    }
+    const current = await exec(engine, ["image", "inspect", "--format", "{{json .Id}}", tag.tag]);
+    let currentId = "";
+    try {
+      currentId = current.code === 0 ? String(JSON.parse(current.stdout.trim())) : "";
+    } catch {
+      currentId = "";
+    }
+    if (currentId !== tag.id) {
+      removed.push({ tag: tag.tag, id: tag.id, ok: false, stderr: `skipped: tag now points at ${currentId || "nothing"}` });
+      continue;
+    }
+    const result = await exec(engine, ["image", "rm", tag.tag]);
+    removed.push({ tag: tag.tag, id: tag.id, ok: result.code === 0, ...(result.code === 0 ? {} : { stderr: result.stderr.trim().slice(0, 300) }) });
+  }
+  return removed;
 }
 
 // ── doctor ───────────────────────────────────────────────────────────────────

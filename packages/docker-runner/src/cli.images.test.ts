@@ -158,3 +158,51 @@ test("#2554 images: the first --env-file supplies settings; A2A_DOCKER_RUNNER_EN
     assert.deepEqual(configuredFiles(swapped.report), [first, fromVar, second].sort());
   });
 });
+
+/** Run `images` and keep the exit code and stderr (execFile rejects on a non-zero exit). */
+async function runImagesRaw(fixture: Fixture, args: string[]): Promise<{ code: number; stdout: string; stderr: string; calls: string[][] }> {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("A2A_")) env[key] = value;
+  env.PATH = `${fixture.bin}${delimiter}${process.env.PATH ?? ""}`;
+  const result = await execFileAsync(process.execPath, [CLI, "images", "--env-dir", fixture.envDir, ...args], { env, timeout: 60_000 }).then(
+    ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+    (error: { code?: number; stdout?: string; stderr?: string }) => ({ code: Number(error.code ?? -1), stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
+  );
+  const log = await readFile(fixture.callLog, "utf8").catch(() => "");
+  return { ...result, calls: log.split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]) };
+}
+
+test("#2655 images rollout mode: a failed --min-free check exits 3 and prints the candidates (tag · size) on stderr", async () => {
+  await withFixture(async (fixture) => {
+    const rollout = ["--current", `${R}:one`, "--previous", `${R}:two`];
+    const low = await runImagesRaw(fixture, [...rollout, "--min-free", "1000000T"]);
+    assert.equal(low.code, 3, low.stderr);
+    const report = JSON.parse(low.stdout) as { mode: string; census: string; diskCheck: { ok: boolean }; plan: { candidates: Array<{ tag: string }> } };
+    assert.equal(report.mode, "dry-run");
+    assert.equal(report.diskCheck.ok, false);
+    assert.deepEqual(report.plan.candidates.map((entry) => entry.tag).sort(), [`${R}:old`, `${R}:three`]);
+    assert.equal(report.census, "egress-proxy image = runner image: n/a (no a2a-egress-proxy container)");
+    assert.match(low.stderr, /^disk check failed: \S+ free on \/ \(needs 1000000\.0TiB\)$/m);
+    for (const tag of ["three", "old"]) assert.match(low.stderr, new RegExp(`^  ${R}:${tag} · 1\\.0KiB · `, "m"), low.stderr);
+    assert.doesNotMatch(low.stderr, new RegExp(`^  ${R}:(one|two) · `, "m"));
+
+    const enough = await runImagesRaw(fixture, [...rollout, "--min-free", "1B"]);
+    assert.equal(enough.code, 0, enough.stderr);
+    assert.equal((JSON.parse(enough.stdout) as { diskCheck: { ok: boolean } }).diskCheck.ok, true);
+    assert.equal(enough.stderr, "");
+    // Dry-run: the fake engine only ever answered inventory calls.
+    assert.ok(!enough.calls.some(([, a, b]) => a === "image" && b === "rm"), JSON.stringify(enough.calls));
+  });
+});
+
+test("#2655 images rollout mode: #2547-only flags and --min-free with --apply are errors, nothing runs", async () => {
+  await withFixture(async (fixture) => {
+    const mixed = await runImagesRaw(fixture, ["--current", `${R}:one`, "--keep-rollback", "1"]);
+    assert.equal(mixed.code, 1);
+    assert.match(mixed.stderr, /--keep-rollback cannot be combined with --current/);
+    const applyCheck = await runImagesRaw(fixture, ["--current", `${R}:one`, "--previous", `${R}:two`, "--min-free", "10G", "--apply"]);
+    assert.equal(applyCheck.code, 1);
+    assert.match(applyCheck.stderr, /--min-free is the rollout prep disk check/);
+    assert.deepEqual(applyCheck.calls, [], "argument errors stop before any engine call");
+  });
+});
