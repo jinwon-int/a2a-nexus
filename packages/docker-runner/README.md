@@ -145,6 +145,9 @@ CONNECT proxy instead (design: [egress-proxy-design](docs/egress-proxy-design.md
 - `a2a-docker-runner install --egress [--dry-run]` creates the network, stages
   the proxy bundle, (re)creates the labelled proxy container (hardened, non-root,
   healthchecked) and waits for it to be healthy. Recreating drops open tunnels.
+  The proxy runs `A2A_DOCKER_RUNNER_IMAGE` as it was at install time and is not
+  recreated when that changes: a worker rollout reruns this step when idle (#2655,
+  [rollout checklist](docs/release-rollout-checklist.md) step 11).
 - With the mode on, `run` refuses to start a task (before any workDir or model
   call) unless the network is internal and the proxy is running, healthy, on
   that network, and in the same mode. `doctor` reports the same as `egressProxy`.
@@ -166,6 +169,7 @@ node dist/cli.js doctor
 node dist/cli.js install
 node dist/cli.js cleanup --ttl 24h --dry-run
 node dist/cli.js images            # stale runner image tags (dry-run)
+node dist/cli.js images --current <new> --previous <old>   # rollout mode (#2655, dry-run)
 node dist/cli.js run examples/task.canonical.json
 node dist/cli.js run examples/task.github.json
 node dist/cli.js run examples/task.github-evidence.json
@@ -663,6 +667,21 @@ adds `docker builder prune -f --filter until=<min-age>` — the engine's whole b
 only runner builds (skipped on podman). Only `A2A_*IMAGE` keys are parsed out of env files and environs, and
 engine inspect calls request only the fields used (never `Config.Env`). If the node builds runner images,
 protect the base tag with `--keep`.
+
+**Rollout mode (#2655).** A worker rollout knows both images, so `--current <new> --previous <old>` replaces the
+rules above with an explicit one: in the repository of `--current`, keep `--current` and `--previous` (the
+rollback) and list as candidates only tags built before both that no container (running or stopped), running
+worker env, live env file or `--keep` uses. Env backups are not read, other repositories (other runner flavors
+included) are never touched, and images built after the older of the two are kept (`not-older`). Nothing is a
+candidate (`rule-blocked`, `--apply` exits 2) when `--previous` is missing or not a local image, is the same image
+as `--current`, or either has no usable creation time; `--apply` is also refused when `/proc` could not be read
+completely or an in-use reference does not resolve, re-plans before deleting, and uses `image rm` without `-f`.
+`census` reports whether the egress-proxy container (`A2A_DOCKER_RUNNER_EGRESS_PROXY_NAME`) runs the `--current`
+image (`yes` / `NO` / `n/a`). `--min-free <size>` (K/M/G/T = powers of 1024, dry-run only) is the rollout prep
+disk check: below it on `/` or the engine root the command exits 3 and prints the cleanup candidates as
+`tag · size · id` on stderr. The `--keep-rollback`, `--keep-newer`, `--include-newer`, `--min-age`,
+`--repository`, `--deploy-record-dir` and `--builder-cache` flags cannot be combined with `--current`. The
+rollout order is in [the rollout checklist](docs/release-rollout-checklist.md) step 11.
 
 `doctor` reports `runnerImageDisk` (warn-only; it never fails doctor): `warn` below 10% or 5GiB free on `/` or
 the engine root, with the stale tag count and reclaimable size; the inventory is bounded by a 10s timeout and is

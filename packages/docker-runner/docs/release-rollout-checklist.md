@@ -165,6 +165,51 @@ Excluded legacy target:
     per-node operator decision:
     run `a2a-docker-runner images --apply` only with that node's approval, and record the removed tags/ids and
     the before/after `df` it prints.
+11. **Runner image change: egress proxy and current + previous retention (#2655)** — when the rollout switches
+    `A2A_DOCKER_RUNNER_IMAGE` from `<prev>` (the value in the env backup taken before the switch) to `<new>`, run
+    these on each target, in this order:
+
+    1. **Prep disk check** (after the image load, before the switch). `<deployed>` is the image the worker runs now:
+
+       ```bash
+       a2a-docker-runner images --current <new> --previous <deployed> --min-free 10G
+       ```
+
+       Exit 3 means less than 10G free on `/` or the engine root; stderr then lists the cleanup candidates as
+       `tag · size · id` — the images step 4 would remove after this rollout. Deleting any of them before the
+       rollout is a separate per-node approval.
+    2. **Recreate the egress proxy** (nodes with `A2A_DOCKER_RUNNER_EGRESS_MODE` observe/enforce, including a
+       trusted claude-code lane where it defaults to enforce). `install --egress` builds the proxy from the runner
+       image in the env file it reads and nothing recreates it when that image changes. After the env switch,
+       behind the same idle gate as the worker restart — no patch task in flight: no worker child process and no
+       running `a2a-docker-runner*` task container other than the proxy (recreating drops open tunnels):
+
+       ```bash
+       a2a-docker-runner install --egress --dry-run --env-file <worker env file>   # proxy-run must name <new>
+       a2a-docker-runner install --egress --env-file <worker env file>             # exit 1 unless egress.readiness.ready
+       a2a-docker-runner doctor --env-file <worker env file>                       # egressProxy: ok
+       ```
+
+       If the gate reports busy, wait for the next idle window; do not force it.
+    3. **Census line** — record the `census` field of the dry-run with the rollout census:
+
+       ```bash
+       a2a-docker-runner images --current <new> --previous <prev>   # .census
+       ```
+
+       `egress-proxy image = runner image: yes (…)` passes; `NO (…)` on an egress node fails the census (go back to
+       2); `n/a (no a2a-egress-proxy container)` is expected where the egress mode is off.
+    4. **Keep current + previous** (last step, after every target and canary passed; part of the approved rollout):
+
+       ```bash
+       a2a-docker-runner images --current <new> --previous <prev>           # dry-run: plan.keep / plan.candidates
+       a2a-docker-runner images --current <new> --previous <prev> --apply
+       ```
+
+       Candidates are only tags of the `<new>` repository built before both images that no container (running or
+       stopped), running worker env, live env file or `--keep` uses; other repositories are never touched. Nothing
+       is removed (`--apply` exits 2) when `<prev>` is not a local image or is the same image as `<new>`, or when
+       `/proc` could not be read completely. Record `removed` and the before/after `disk`.
 
 ## Chaos E2E release gate
 
@@ -208,8 +253,9 @@ Failure output is intentionally non-silent: each failed scenario includes the fa
 - Stop rollout immediately if CI, `doctor`, package bin smoke, or evidence reporting fails on any active target.
 - Revert the worker package/config on the affected target to the last known-good release or commit.
 - For a runner image rollback, restore the previous `A2A_DOCKER_RUNNER_IMAGE` from the env backup; `images`
-  keeps that tag as the rollback by default. If it was already removed, reload it (`docker load`) before the
-  worker restart.
+  keeps that tag as the rollback by default (`--previous` in the #2655 rollout mode). If it was already removed,
+  reload it (`docker load`) before the worker restart. On an egress node, recreate the proxy afterwards when idle
+  (`a2a-docker-runner install --egress`) so it runs the restored image.
 - Re-run `a2a-docker-runner doctor` and one smoke task on the reverted target.
 - Record the failed target, commit, command, and sanitized logs in the follow-up issue/PR. Do not include tokens, private key material, raw session dumps, or secret file contents.
 - Keep `workerDelta` excluded during rollback unless a separate operator-approved legacy task explicitly covers it.

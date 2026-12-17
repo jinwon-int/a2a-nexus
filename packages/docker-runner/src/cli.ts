@@ -30,6 +30,7 @@ import {
   parseImagesArgs,
   pruneRunnerImages,
 } from "./runner-images.js";
+import { diskCheckFailureLines, rolloutImagesArgs, rolloutRunnerImages } from "./runner-image-rollout.js";
 import { runTask } from "./runner.js";
 import type { RunnerTask } from "./types.js";
 
@@ -153,6 +154,27 @@ async function main(): Promise<void> {
     const env = mergeRunnerEnvFile({ ...process.env }, envFile);
     const engineFlag = single("--engine") ?? env.A2A_DOCKER_RUNNER_ENGINE ?? "docker";
     if (engineFlag !== "docker" && engineFlag !== "podman") throw new Error(`invalid --engine: ${engineFlag}`);
+    const isRoot = typeof process.getuid === "function" ? process.getuid() === 0 : undefined;
+    const rollout = rolloutImagesArgs(args);
+    if (rollout) {
+      // #2655 rollout mode: keep --current + --previous, --min-free prep disk check, egress-proxy census line.
+      const report = await rolloutRunnerImages({
+        ...rollout,
+        engine: engineFlag,
+        apply: args.apply,
+        keepRefs: args.values["--keep"] ?? [],
+        envDir: single("--env-dir") ?? DEFAULT_ENV_DIR,
+        extraLiveFiles: explicitEnvFiles,
+        egressProxyName: env.A2A_DOCKER_RUNNER_EGRESS_PROXY_NAME?.trim() || undefined,
+        isRoot,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      for (const line of diskCheckFailureLines(report)) console.error(line);
+      if (report.diskCheck && !report.diskCheck.ok) process.exitCode = 3;
+      else if (report.mode === "apply" && !report.plan.applyAllowed) process.exitCode = 2;
+      else if (!report.ok) process.exitCode = 1;
+      return;
+    }
     const keepRollbackFlag = single("--keep-rollback");
     const keepRollback = keepRollbackFlag === undefined ? DEFAULT_KEEP_ROLLBACK : Number(keepRollbackFlag);
     if (!Number.isInteger(keepRollback) || keepRollback < 0) throw new Error(`invalid --keep-rollback: ${keepRollbackFlag}`);
@@ -179,7 +201,7 @@ async function main(): Promise<void> {
       deployRecordDirs,
       // An env file the operator named is live evidence wherever it lives (the stale CLI default is not).
       extraLiveFiles: explicitEnvFiles,
-      isRoot: typeof process.getuid === "function" ? process.getuid() === 0 : undefined,
+      isRoot,
     });
     console.log(JSON.stringify(report, null, 2));
     if (report.mode === "apply" && !report.plan.applyAllowed) process.exitCode = 2;
@@ -268,6 +290,14 @@ Usage:
      "image rm" without -f, and is refused (exit 2) when an in-use/--keep ref does not resolve, /proc is not fully
      readable, or there is no in-use evidence. --builder-cache adds "docker builder prune -f --filter until=<min-age>"
      (the engine's whole build cache older than that, not only runner builds).)
+  a2a-docker-runner images --current <image-ref> --previous <image-ref> [--min-free 10G | --apply] [--keep <image-ref>]...
+                           [--engine docker|podman] [--env-dir /etc/default] [--env-file <file>]...
+    (#2655 worker rollout mode: in the --current repository keep --current and --previous (rollback); candidates
+     are only its tags built before both that no container (running or stopped), running worker env, live env
+     file or --keep uses. Nothing is a candidate when --previous is missing or not local, equals --current, or
+     either has no creation time. "census" says whether the egress-proxy container runs --current. --min-free
+     is the prep disk check: below it on / or the engine root, exit 3 and print the candidates (tag · size) on
+     stderr. --apply re-plans, re-checks each tag's id and uses "image rm" without -f; refused (exit 2) as above.)
   a2a-docker-runner run <task.json>
   cat task.json | a2a-docker-runner run -
 `);
