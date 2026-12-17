@@ -51,6 +51,7 @@ switch (process.env.DANSO_FAKE_MODE || "ok") {
   case "bad_status": process.stdout.write(JSON.stringify({ ...contract, status: "maybe" })); tail(); process.exit(0);
   case "exit2": process.stderr.write("ZAI_API_KEY is required: environment variable not found\\n"); tail("configuration", 2); process.exit(2);
   case "exit3": process.stderr.write("provider request failed\\n"); tail("provider", 3); process.exit(3);
+  case "exit3_leak": process.stderr.write("provider request failed: token " + ["ghp", "A".repeat(36)].join("_") + " Authorization: Bearer leak-me\\n"); tail("provider", 3); process.exit(3);
   case "exit124": tail("run_timeout", 124); process.exit(124);
   case "exit1": tail("mystery", 1); process.exit(1);
 }
@@ -239,6 +240,21 @@ test("danso exit codes map onto the structured bridge failure classes", () => {
 		} finally {
 			fx.cleanup();
 		}
+	}
+});
+
+// #2621 P3: danso's plain diagnostics are relayed through the shared redaction.
+test("danso failure diagnostics are redacted before they are relayed", () => {
+	const fx = fixture();
+	try {
+		const result = runBridge({ ...fx.env, DANSO_FAKE_MODE: "exit3_leak" });
+		assert.equal(result.status, 1);
+		assert.equal(bridgeErrorOf(result.stderr).code, "analysis_bridge_provider_failure");
+		assert.match(result.stderr, /provider request failed: token \[redacted-token\] Authorization: Bearer \[redacted\]/);
+		assert.equal(result.stderr.includes(["ghp", "A".repeat(36)].join("_")), false, result.stderr);
+		assert.equal(result.stderr.includes("leak-me"), false, result.stderr);
+	} finally {
+		fx.cleanup();
 	}
 });
 

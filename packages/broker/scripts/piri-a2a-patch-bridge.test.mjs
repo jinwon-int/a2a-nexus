@@ -137,6 +137,22 @@ test("missing repository fails closed", () => {
 	assert.match(result.stderr, /patch_bridge_invalid_task/);
 });
 
+// #2621 P3: every failure record goes through the shared redaction.
+test("failure records redact token-shaped text in the message", () => {
+	const gh = ["ghp", "A".repeat(36)].join("_");
+	const result = runBridge(
+		["agent", "--local", "--json", "--message", patchMessage(), "--timeout", "5"],
+		{ A2A_PIRI_CONFIG_DIR: join(tmpdir(), `piri-patch-redact-${process.pid}`, gh) },
+	);
+	assert.equal(result.status, 1, result.stderr);
+	const line = result.stderr.split("\n").find((l) => l.startsWith("A2A_BRIDGE_ERROR="));
+	assert.ok(line, result.stderr);
+	const record = JSON.parse(line.slice("A2A_BRIDGE_ERROR=".length));
+	assert.equal(record.code, "patch_bridge_failed");
+	assert.match(record.message, /piri credential file does not exist: .*\[redacted-token\]/);
+	assert.equal(result.stderr.includes(gh), false, result.stderr);
+});
+
 test("missing piri auth fails closed without leaking file contents", () => {
 	const dir = mkdtempSync(join(tmpdir(), "piri-patch-noauth-"));
 	try {

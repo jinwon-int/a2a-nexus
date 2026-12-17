@@ -1107,6 +1107,23 @@ test("#2256 A4 analysis and patch bridges share one redaction rule", () => {
   assert.equal(analysis.text, patch.text, "bridge redactors drifted");
 });
 
+// #2621 P3: the danso / piri / codex bridges use lib/secret-redaction.mjs. The
+// Claude bridges keep their own copy until P5, so pin all three to one rule.
+test("#2621 P3 shared lib redactSecrets is the Claude bridges' rule", async () => {
+  const { redactSecrets: libRedact } = await import("./lib/secret-redaction.mjs");
+  const analysis = loadBridgeRedactor("./claude-a2a-analysis-bridge.mjs");
+  const libSource = readFileSync(new URL("./lib/secret-redaction.mjs", import.meta.url), "utf8");
+  const match = /\nexport function redactSecrets\(value\) \{\n[\s\S]*?\n\}\n/.exec(libSource);
+  assert.ok(match, "lib redactSecrets not found");
+  assert.equal(match[0].replace("\nexport function", "\nfunction"), analysis.text, "lib redactor drifted from the Claude bridges");
+  const gh = ["ghp", "A".repeat(36)].join("_");
+  const tg = ["123456789", "AAHdqTcvCH1vGW-JxfSeofSAs0K5PALDsaw"].join(":");
+  const sample = `claude-a2a-patch-bridge ${"a".repeat(40)} ${gh} ${tg} TOKEN=abc Authorization: Bearer xyz Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9`;
+  assert.equal(libRedact(sample), analysis.fn(sample));
+  assert.equal(libRedact(undefined), "");
+  assert.equal(libRedact(null), "");
+});
+
 test("#2256 A4 bridge redaction keeps identifiers and digests, redacts secrets", () => {
   const { fn: redact } = loadBridgeRedactor("./claude-a2a-patch-bridge.mjs");
   const sha1 = "0123456789abcdef0123456789abcdef01234567";

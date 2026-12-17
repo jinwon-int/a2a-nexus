@@ -45,6 +45,7 @@ import {
 	safeText,
 } from "./lib/analysis-source-bundle.mjs";
 import { normalizeAnalysisLists, sourceCarrierStatsFromEnv } from "./lib/source-carriers.mjs";
+import { redactSecrets } from "./lib/secret-redaction.mjs";
 import { truncateUtf16Safe, truncateUtf8ToBytesSafe } from "./lib/utf8-byte-budget.mjs";
 
 // #2621: env-rejection warnings name this bridge (positiveIntegerEnv prefix).
@@ -73,7 +74,7 @@ const STRUCTURED_OUTPUT_MODE = "piri_output_schema";
 const IMAGE_SCHEMA_PATH = "/etc/a2a-runner/piri-analysis-output.schema.json";
 
 function die(message, code = 1) {
-	console.error(message);
+	console.error(redactSecrets(message));
 	process.exit(code);
 }
 
@@ -225,7 +226,8 @@ function bridgeError({ code, stage, failureShape, message, elapsedMs, context })
 	// provider. Undefined context fields drop off the wire.
 	const bounded = Object.fromEntries(Object.entries(detail).filter(([, value]) => value !== undefined));
 	console.error(`A2A_BRIDGE_ERROR=${JSON.stringify(bounded)}`);
-	if (message) console.error(truncateUtf16Safe(String(message), 2000));
+	// #2621 P3: piri stderr is relayed redacted, then bounded.
+	if (message) console.error(truncateUtf16Safe(redactSecrets(message), 2000));
 	process.exit(1);
 }
 

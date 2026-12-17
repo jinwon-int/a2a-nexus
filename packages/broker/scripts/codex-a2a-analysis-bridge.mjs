@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { analysisCompletionMarker, buildAnalysisHarness } from "./lib/analysis-harness-fingerprint.mjs";
 import { codexExecutionTelemetry, normalizeAnalysisExecutionTelemetry } from "./lib/analysis-execution-telemetry.mjs";
+import { redactSecrets as redactSecretText } from "./lib/secret-redaction.mjs";
 import { truncateUtf16Safe, truncateUtf16SafeTail } from "./lib/utf8-byte-budget.mjs";
 
 const BRIDGE_FILE = fileURLToPath(import.meta.url);
@@ -48,12 +49,10 @@ function safeText(value, fallback = "") {
 }
 
 function redactSecrets(value) {
-  const redacted = safeText(value)
-    .replace(/gh[pousr]_[A-Za-z0-9_]+/g, "[redacted-token]")
-    .replace(/\b(Authorization\s*[:=]\s*Bearer\s+)[^\s"']+/gi, "$1[redacted]")
-    .replace(/\b(BROKER_EDGE_SECRET|A2A_EDGE_SECRET|EDGE_SECRET|TOKEN|SECRET|API[_-]?KEY|PASSWORD)=\S+/gi, "$1=[redacted]");
-  // #2533: never split a surrogate pair at the 4000-unit cap.
-  return truncateUtf16Safe(redacted, 4000);
+  // #2621 P3: the shared bridge rule replaces the former GitHub-token /
+  // Bearer / assignment-only rule. #2533: never split a surrogate pair at the
+  // 4000-unit cap.
+  return truncateUtf16Safe(redactSecretText(value), 4000);
 }
 
 function die(message) {

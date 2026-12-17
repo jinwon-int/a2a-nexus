@@ -58,6 +58,7 @@ import {
 	safeText,
 } from "./lib/analysis-source-bundle.mjs";
 import { normalizeAnalysisLists, sourceCarrierStatsFromEnv } from "./lib/source-carriers.mjs";
+import { redactSecrets } from "./lib/secret-redaction.mjs";
 import { truncateUtf16Safe, truncateUtf8ToBytesSafe } from "./lib/utf8-byte-budget.mjs";
 
 // #2533: env-rejection warnings name this bridge (positiveIntegerEnv prefix).
@@ -99,7 +100,7 @@ const DANSO_ERROR_CATEGORIES = new Set([
 const PASSTHROUGH_ENV = /^(DANSO_[A-Z0-9_]+|LANG|LC_[A-Z]+|TZ|SSL_CERT_FILE|SSL_CERT_DIR)$/;
 
 function die(message, code = 1) {
-	console.error(message);
+	console.error(redactSecrets(message));
 	process.exit(code);
 }
 
@@ -351,8 +352,9 @@ function bridgeError({ code, stage, failureShape, message, elapsedMs, context })
 	const bounded = Object.fromEntries(Object.entries(detail).filter(([, value]) => value !== undefined));
 	console.error(`A2A_BRIDGE_ERROR=${JSON.stringify(bounded)}`);
 	// Only danso's own plain diagnostics (no DANSO_* records, no prompt text)
-	// are relayed, and only as a bounded excerpt.
-	if (message) console.error(truncateUtf16Safe(String(message), 2000));
+	// are relayed, and only as a bounded excerpt — redacted first (#2621 P3),
+	// so a cut cannot leave the head of a token unredacted.
+	if (message) console.error(truncateUtf16Safe(redactSecrets(message), 2000));
 	process.exit(1);
 }
 
