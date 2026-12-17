@@ -1,0 +1,37 @@
+{
+  "description": "Test files under packages/broker/scripts that no test-manifest.json step runs, each with a kind and a reason (#2656). scripts/check-broker-test-manifest.test.mjs fails when a test file there is neither run by a manifest step nor listed here, and when an entry here names a missing file or a file a step already runs. Kinds: fails-on-main (fails when run; fix it in its own issue, then move it into the manifest), flaky, needs-live (network or a live service), needs-build (a build the manifest does not run), run-elsewhere (another CI job runs it), pending-registration (passes offline but no CI job runs it; registering it needs its own decision). An npm alias that names a file is not a CI run: no CI job runs ad-hoc npm scripts (#2257 B3).",
+  "excluded": {
+    "scripts/broker-comprehensive-diagnostics.test.mjs": {
+      "kind": "pending-registration",
+      "reason": "No CI job runs it: only the broker npm alias test:comprehensive-diagnostics names it. Passed offline twice (45/45). Outside the 17 files #2656 approved for registration."
+    },
+    "scripts/broker-livez-stall-attribution.test.mjs": {
+      "kind": "pending-registration",
+      "reason": "No CI job runs it: only the broker npm alias test:livez-stall names it. Passed offline twice (28/28). Outside the 17 files #2656 approved for registration."
+    },
+    "scripts/coverage-baseline-report.test.mjs": {
+      "kind": "run-elsewhere",
+      "reason": "The broker CI job runs it through the coverage:baseline script (scripts/run-monorepo-package-ci-parity.mjs broker surface), after that script's own build:tests."
+    },
+    "scripts/edge-secret-rotation-diagnostics.test.mjs": {
+      "kind": "pending-registration",
+      "reason": "No CI job runs it: only the broker npm alias test:edge_secret_rotation_diagnostics names it. Passed offline twice (5/5). Outside the 17 files #2656 approved for registration."
+    },
+    "scripts/public-readiness-scan.test.mjs": {
+      "kind": "pending-registration",
+      "reason": "No CI job runs it. The #2656 name-based recount counted it as run only because test/conformance/public-readiness-scan.test.mjs in scripts/release-gate-manifest.json has the same file name. Passed offline twice (43/43)."
+    },
+    "scripts/round-coordinator-closeout-dry-run.test.mjs": {
+      "kind": "fails-on-main",
+      "reason": "Fails on main (3/52): its CLI cases run without --now, and the fixture lane timeouts (2026-05) are past, so the pending lanes are no longer reported missing (expected 5, got 0). Only the npm alias test:round_coordinator_closeout_dry_run names it. Tracked in #2659."
+    },
+    "scripts/terminal-brief.test.mjs": {
+      "kind": "fails-on-main",
+      "reason": "Fails on main (2/7): it pins 59 tools but terminal-brief-manifest.json lists 18 since #1791 and #2481, and its passthrough probe spawns terminal-brief-sidecar-dry-run-gate.mjs, which #1791 deleted. Tracked in #2658."
+    },
+    "scripts/terminal-brief-activation-report.test.mjs": {
+      "kind": "pending-registration",
+      "reason": "No CI job runs it: only the broker npm alias test:terminal_brief_activation_report names it. Passed offline twice (6/6). Outside the 17 files #2656 approved for registration."
+    }
+  }
+}

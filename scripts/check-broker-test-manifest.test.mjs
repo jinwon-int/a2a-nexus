@@ -7,9 +7,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  auditScriptTestListing,
   auditTestCoverage,
   commandsFromManifest,
+  EXCLUSION_KINDS,
   expandTestPatterns,
+  listScriptTestFiles,
   loadTestManifest,
   testFilePatterns,
 } from '../packages/broker/scripts/run-test-manifest.mjs';
@@ -28,6 +31,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
 const BROKER_ROOT = join(REPO_ROOT, 'packages/broker');
 const MANIFEST = join(BROKER_ROOT, 'scripts/test-manifest.json');
+const EXCLUSIONS = join(BROKER_ROOT, 'scripts/test-manifest-exclusions.json');
 
 test('broker test manifest preserves the legacy command sequence', () => {
   const manifest = loadTestManifest(MANIFEST);
@@ -144,4 +148,81 @@ test('broker test manifest runner fails before running a test step that matches 
   assert.equal(res.status, 1);
   assert.match(res.stderr, /gone runs node --test but its patterns match 0 test files/);
   assert.doesNotMatch(res.stdout, /step 1\/1: node --test/);
+});
+
+// #2656: every packages/broker/scripts test file is run by a step or excluded with a reason.
+
+const listingManifest = { entries: [{ name: 'tests', command: 'node --test scripts/listed.test.mjs scripts/lib/nested.test.mjs' }] };
+const reason = 'needs a live broker endpoint';
+
+test('listScriptTestFiles finds test files under scripts/ recursively and nothing else', () => {
+  const dir = treeWith(['scripts/a.test.mjs', 'scripts/lib/b.test.mjs', 'scripts/c.mjs', 'src/d.test.ts', 'dist/e.test.js']);
+  assert.deepEqual(listScriptTestFiles(dir), ['scripts/a.test.mjs', 'scripts/lib/b.test.mjs']);
+});
+
+test('auditScriptTestListing passes a test file a step runs, including one under scripts/lib', () => {
+  const dir = treeWith(['scripts/listed.test.mjs', 'scripts/lib/nested.test.mjs']);
+  const audit = auditScriptTestListing(listingManifest, { excluded: {} }, dir);
+  assert.deepEqual(audit.errors, []);
+  assert.equal(audit.files, 2);
+  assert.equal(audit.run, 2);
+});
+
+test('auditScriptTestListing fails a test file that no step runs and no exclusion names', () => {
+  const dir = treeWith(['scripts/listed.test.mjs', 'scripts/lib/nested.test.mjs', 'scripts/node-a-new.test.mjs']);
+  const audit = auditScriptTestListing(listingManifest, { excluded: {} }, dir);
+  assert.deepEqual(audit.unlisted, ['scripts/node-a-new.test.mjs']);
+  assert.deepEqual(audit.errors, [
+    'scripts/node-a-new.test.mjs is run by no manifest step and not listed in test-manifest-exclusions.json',
+  ]);
+});
+
+test('auditScriptTestListing passes a test file excluded with a kind and a reason', () => {
+  const dir = treeWith(['scripts/listed.test.mjs', 'scripts/lib/nested.test.mjs', 'scripts/live.test.mjs']);
+  const audit = auditScriptTestListing(
+    listingManifest,
+    { excluded: { 'scripts/live.test.mjs': { kind: 'needs-live', reason } } },
+    dir,
+  );
+  assert.deepEqual(audit.errors, []);
+  assert.equal(audit.excluded, 1);
+});
+
+test('auditScriptTestListing reports an exclusion for a missing file and for a file a step runs', () => {
+  const dir = treeWith(['scripts/listed.test.mjs', 'scripts/lib/nested.test.mjs']);
+  const audit = auditScriptTestListing(
+    listingManifest,
+    { excluded: {
+      'scripts/gone.test.mjs': { kind: 'flaky', reason },
+      'scripts/listed.test.mjs': { kind: 'fails-on-main', reason },
+    } },
+    dir,
+  );
+  assert.deepEqual(audit.stale, ['scripts/gone.test.mjs', 'scripts/listed.test.mjs']);
+  assert.deepEqual(audit.errors, [
+    'stale exclusion scripts/gone.test.mjs: the file does not exist',
+    'stale exclusion scripts/listed.test.mjs: a manifest step already runs it',
+  ]);
+});
+
+test('auditScriptTestListing rejects an exclusion without a known kind or a reason, and a malformed file', () => {
+  const dir = treeWith(['scripts/listed.test.mjs', 'scripts/lib/nested.test.mjs', 'scripts/x.test.mjs', 'scripts/y.test.mjs']);
+  const audit = auditScriptTestListing(
+    listingManifest,
+    { excluded: { 'scripts/x.test.mjs': { kind: 'later', reason }, 'scripts/y.test.mjs': { kind: 'flaky', reason: 'tbd' } } },
+    dir,
+  );
+  assert.deepEqual(audit.unlisted, [], 'a malformed entry is reported once, not also as unlisted');
+  assert.deepEqual(audit.errors, [
+    `exclusion scripts/x.test.mjs: kind must be one of ${EXCLUSION_KINDS.join(', ')}`,
+    'exclusion scripts/y.test.mjs: needs a reason of at least 10 characters',
+  ]);
+  const missing = auditScriptTestListing(listingManifest, {}, treeWith(['scripts/listed.test.mjs']));
+  assert.deepEqual(missing.errors, ['exclusions: "excluded" must be an object of file -> { kind, reason }']);
+});
+
+test('every packages/broker/scripts test file is run by a manifest step or excluded with a reason', () => {
+  const audit = auditScriptTestListing(loadTestManifest(MANIFEST), JSON.parse(readFileSync(EXCLUSIONS, 'utf8')), BROKER_ROOT);
+  assert.deepEqual(audit.errors, []);
+  assert.equal(audit.run + audit.excluded, audit.files);
 });

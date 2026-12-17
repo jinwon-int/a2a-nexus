@@ -23,6 +23,15 @@
  *     is matched by no step (stale cache output without a source is ignored).
  * A single pattern that matches nothing is reported as a warning. Each step
  * prints its test-file count so before/after counts can be compared.
+ *
+ * Unlisted-test guard (#2656). The audit above only sees files a pattern
+ * names, so a new test file under scripts/ that no step names never ran and
+ * nothing failed (17 such files on main 090d64d0). auditScriptTestListing
+ * requires every scripts/** test file to be run by a step or listed in
+ * test-manifest-exclusions.json with a kind and a reason, and reports an
+ * exclusion for a missing file or for a file a step already runs. It is
+ * static (no dist/ needed); scripts/check-broker-test-manifest.test.mjs runs
+ * it against this tree from the root release gate.
  */
 import { existsSync, globSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -143,6 +152,59 @@ export function auditTestCoverage(manifest, cwd = PACKAGE_ROOT) {
   );
   for (const file of uncovered) errors.push(`compiled test ${file} is not matched by any manifest step (it would silently stop running)`);
   return { perEntry, total: covered.size, compiled: compiled.length, uncovered, errors, warnings };
+}
+
+/** Why a test file is not run by the manifest; see test-manifest-exclusions.json (#2656). */
+export const EXCLUSION_KINDS = Object.freeze([
+  'fails-on-main', 'flaky', 'needs-live', 'needs-build', 'run-elsewhere', 'pending-registration',
+]);
+
+const toPosix = (file) => file.replace(/\\/g, '/');
+
+/** Every test file under scripts/ (recursive), as sorted package-relative POSIX paths. */
+export function listScriptTestFiles(cwd = PACKAGE_ROOT) {
+  return globSync('scripts/**/*.test.{mjs,cjs,js}', { cwd }).map(toPosix).sort();
+}
+
+/**
+ * #2656: each scripts/** test file must be run by a manifest step or be
+ * excluded with a kind and a reason. `exclusions` is the parsed exclusion
+ * file. An exclusion naming a missing file or a file a step runs is stale.
+ */
+export function auditScriptTestListing(manifest, exclusions, cwd = PACKAGE_ROOT) {
+  const errors = [];
+  const run = new Set();
+  for (const entry of manifest.entries) {
+    for (const file of expandTestPatterns(testFilePatterns(entry.command), cwd).files) run.add(toPosix(file));
+  }
+  const raw = exclusions?.excluded;
+  const excluded = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  if (excluded !== raw) errors.push('exclusions: "excluded" must be an object of file -> { kind, reason }');
+  for (const [file, value] of Object.entries(excluded)) {
+    if (!EXCLUSION_KINDS.includes(value?.kind)) {
+      errors.push(`exclusion ${file}: kind must be one of ${EXCLUSION_KINDS.join(', ')}`);
+    } else if (typeof value.reason !== 'string' || value.reason.trim().length < 10) {
+      errors.push(`exclusion ${file}: needs a reason of at least 10 characters`);
+    }
+  }
+  const files = listScriptTestFiles(cwd);
+  const present = new Set(files);
+  const unlisted = files.filter((file) => !run.has(file) && !Object.hasOwn(excluded, file));
+  const stale = Object.keys(excluded).filter((file) => !present.has(file) || run.has(file)).sort();
+  for (const file of unlisted) {
+    errors.push(`${file} is run by no manifest step and not listed in test-manifest-exclusions.json`);
+  }
+  for (const file of stale) {
+    errors.push(`stale exclusion ${file}: ${present.has(file) ? 'a manifest step already runs it' : 'the file does not exist'}`);
+  }
+  return {
+    files: files.length,
+    run: files.filter((file) => run.has(file)).length,
+    excluded: Object.keys(excluded).length,
+    unlisted,
+    stale,
+    errors,
+  };
 }
 
 function main() {
