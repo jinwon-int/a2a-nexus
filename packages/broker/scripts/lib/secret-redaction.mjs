@@ -1,10 +1,11 @@
 // Shared redaction for worker bridge diagnostics (#2621 P3).
 //
 // Moved verbatim from the two Claude bridges (`redactSecrets`, #2256 A4 /
-// #2287), which keep their own copy until #2621 P5; the
-// `same output as the Claude bridges` test pins the three against drift. Used
-// by the danso, piri (analysis + patch) and codex bridges, which previously
-// relayed provider/tool stderr unredacted or with a weaker rule.
+// #2287), which import it from here since #2621 P5; the
+// `#2621 P3 shared lib redactSecrets is the Claude bridges' rule` test pins the
+// rule text and a sample output. Also used by the danso, piri (analysis +
+// patch) and codex bridges, which previously relayed provider/tool stderr
+// unredacted or with a weaker rule.
 //
 // Redact before truncating: a cut through a token must not leave the token's
 // head unredacted.

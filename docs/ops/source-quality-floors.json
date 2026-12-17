@@ -37,7 +37,7 @@
     },
     "fileLineCeilings": {
       "newFileMax": 1500,
-      "measuredAt": "2026-12-14",
+      "measuredAt": "2026-12-17",
       "scope": "Tracked production code files (.ts/.mts/.cts/.mjs/.js/.cjs, no .d.ts) under packages/<pkg>/src, packages/<pkg>/scripts and scripts/, excluding the test, generated and archive buckets of classifyFile.",
       "definition": "A file may not exceed newFileMax lines unless it has a ceiling entry; a file with a ceiling entry may not grow past it. Entries exist only for files that predated this floor. Shrinking below a ceiling is reported, not failed; --lower-file-ceilings lowers ceilings to the measured counts and drops entries that are missing or within newFileMax. It never adds an entry or raises a ceiling. measuredAt is the UTC date of the last write that changed a ceiling.",
       "checker": "scripts/check-source-quality-floors.mjs",
@@ -45,7 +45,7 @@
       "ceilings": {
         "packages/broker/scripts/a2a-task-handler.mjs": 3431,
         "packages/broker/scripts/broker-comprehensive-diagnostics.mjs": 3263,
-        "packages/broker/scripts/claude-a2a-patch-bridge.mjs": 2993,
+        "packages/broker/scripts/claude-a2a-patch-bridge.mjs": 2759,
         "packages/broker/scripts/worker-artifact-rollout-guard.mjs": 1609,
         "packages/broker/src/a2a/json-rpc.ts": 1574,
         "packages/broker/src/client/broker-client.ts": 1520,
@@ -53,7 +53,7 @@
         "packages/broker/src/core/completion/round-result-collector.ts": 1779,
         "packages/broker/src/core/completion/terminal-event-outbox.ts": 1688,
         "packages/broker/src/core/store/store.ts": 2717,
-        "packages/broker/src/core/transport/request-security.ts": 1590,
+        "packages/broker/src/core/transport/request-security.ts": 1589,
         "packages/broker/src/core/types.ts": 1808,
         "packages/broker/src/server.ts": 2556,
         "packages/broker/src/shared-state-expiry-conformance-v1.ts": 1858,

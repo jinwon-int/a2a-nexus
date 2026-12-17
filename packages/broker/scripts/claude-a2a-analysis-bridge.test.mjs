@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { CLAUDE_MODEL_TELEMETRY_CONTRACT } from "./lib/claude-model-telemetry.mjs";
+import { redactSecrets as libRedactSecrets } from "./lib/secret-redaction.mjs";
 import {
   analysisHarnessPreflight,
   buildAnalysisHarness,
@@ -1093,35 +1094,77 @@ test("standalone analysis sends the default 80-turn budget to Claude without pro
 
 // ─── #2256 A4: unified bridge redaction (analysis + patch) ──────────────────
 
+// #2621 P5: both Claude bridges import redactSecrets from
+// lib/secret-redaction.mjs, the single copy of the rule (P3 moved it there
+// verbatim). The loader pins that wiring for the named bridge (the import, and
+// no local definition or binding that could shadow it) and returns the rule
+// that bridge runs: the lib function and its source text.
 function loadBridgeRedactor(file) {
   const source = readFileSync(new URL(file, import.meta.url), "utf8");
-  const match = /\nfunction redactSecrets\(value\) \{\n[\s\S]*?\n\}\n/.exec(source);
-  assert.ok(match, `${file}: redactSecrets not found`);
-  const fn = new Function(`function safeText(value, fallback = "") { if (value === undefined || value === null) return fallback; return String(value); }\n${match[0]}\nreturn redactSecrets;`)();
-  return { text: match[0], fn };
+  assert.match(source, /^import \{ redactSecrets \} from "\.\/lib\/secret-redaction\.mjs";$/m, `${file}: redactSecrets must come from lib/secret-redaction.mjs`);
+  assert.doesNotMatch(source, /\b(?:function|const|let|var|class)\s+redactSecrets\b/, `${file}: carries its own redactSecrets`);
+  const libSource = readFileSync(new URL("./lib/secret-redaction.mjs", import.meta.url), "utf8");
+  const match = /\nexport function redactSecrets\(value\) \{\n[\s\S]*?\n\}\n/.exec(libSource);
+  assert.ok(match, "lib redactSecrets not found");
+  return { text: match[0].replace("\nexport function", "\nfunction"), fn: libRedactSecrets };
 }
 
 test("#2256 A4 analysis and patch bridges share one redaction rule", () => {
   const analysis = loadBridgeRedactor("./claude-a2a-analysis-bridge.mjs");
   const patch = loadBridgeRedactor("./claude-a2a-patch-bridge.mjs");
   assert.equal(analysis.text, patch.text, "bridge redactors drifted");
+  assert.equal(analysis.fn, patch.fn, "bridge redactors drifted");
 });
 
-// #2621 P3: the danso / piri / codex bridges use lib/secret-redaction.mjs. The
-// Claude bridges keep their own copy until P5, so pin all three to one rule.
-test("#2621 P3 shared lib redactSecrets is the Claude bridges' rule", async () => {
-  const { redactSecrets: libRedact } = await import("./lib/secret-redaction.mjs");
+// #2621 P3 moved the Claude rule verbatim into lib/secret-redaction.mjs for the
+// danso / piri / codex bridges; P5 deleted the Claude bridges' copies, so they
+// run the lib rule too. With no bridge copy left to compare against, the rule
+// text is pinned to the one both Claude bridges carried before P5 (sha256 of
+// the function from `function` to its closing brace and newline, main
+// 48d0755e), and the sample output to what that copy returned. A deliberate
+// rule change updates both pins.
+test("#2621 P3 shared lib redactSecrets is the Claude bridges' rule", () => {
   const analysis = loadBridgeRedactor("./claude-a2a-analysis-bridge.mjs");
-  const libSource = readFileSync(new URL("./lib/secret-redaction.mjs", import.meta.url), "utf8");
-  const match = /\nexport function redactSecrets\(value\) \{\n[\s\S]*?\n\}\n/.exec(libSource);
-  assert.ok(match, "lib redactSecrets not found");
-  assert.equal(match[0].replace("\nexport function", "\nfunction"), analysis.text, "lib redactor drifted from the Claude bridges");
+  assert.equal(
+    createHash("sha256").update(analysis.text.slice(1)).digest("hex"),
+    "792e81c14db5b686e63fd5ddc182c1b1a903575797b2e8d6959f97ee8a5aec54",
+    "lib redactor drifted from the Claude bridges' rule",
+  );
   const gh = ["ghp", "A".repeat(36)].join("_");
   const tg = ["123456789", "AAHdqTcvCH1vGW-JxfSeofSAs0K5PALDsaw"].join(":");
   const sample = `claude-a2a-patch-bridge ${"a".repeat(40)} ${gh} ${tg} TOKEN=abc Authorization: Bearer xyz Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9`;
-  assert.equal(libRedact(sample), analysis.fn(sample));
-  assert.equal(libRedact(undefined), "");
-  assert.equal(libRedact(null), "");
+  assert.equal(
+    analysis.fn(sample),
+    `claude-a2a-patch-bridge ${"a".repeat(40)} [redacted-token] 123456789:[redacted-secret-like] TOKEN=[redacted] Authorization: Bearer [redacted] [redacted-secret-like]`,
+  );
+  assert.equal(analysis.fn(undefined), "");
+  assert.equal(analysis.fn(null), "");
+});
+
+// #2621 P5: the helpers both Claude bridges carried verbatim live in
+// lib/claude-bridge-core.mjs. A local copy in either bridge would shadow the
+// import and start to drift again, so none may come back. The lib keeps the
+// Claude safeText: undefined/null -> fallback, anything else String(value),
+// no trim.
+test("#2621 P5 Claude bridges import the shared core helpers and keep no local copy", async () => {
+  const core = await import("./lib/claude-bridge-core.mjs");
+  const names = Object.keys(core);
+  assert.equal(names.length, 15, `shared core exports: ${names.join(", ")}`);
+  for (const file of ["./claude-a2a-analysis-bridge.mjs", "./claude-a2a-patch-bridge.mjs"]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    const block = /^import \{([^}]*)\} from "\.\/lib\/claude-bridge-core\.mjs";$/m.exec(source);
+    assert.ok(block, `${file}: imports lib/claude-bridge-core.mjs`);
+    for (const name of block[1].split(",").map((entry) => entry.trim()).filter(Boolean)) {
+      assert.ok(names.includes(name), `${file}: imports unknown ${name}`);
+    }
+    for (const name of names) {
+      assert.doesNotMatch(source, new RegExp(`\\b(?:function|const|let|var|class)\\s+${name}\\b`), `${file}: carries its own ${name}`);
+    }
+  }
+  assert.equal(core.safeText(undefined, "fallback"), "fallback");
+  assert.equal(core.safeText(null), "");
+  assert.equal(core.safeText(42), "42");
+  assert.equal(core.safeText("  padded  "), "  padded  ");
 });
 
 test("#2256 A4 bridge redaction keeps identifiers and digests, redacts secrets", () => {
