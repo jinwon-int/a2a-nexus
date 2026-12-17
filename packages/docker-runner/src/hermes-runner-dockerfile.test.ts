@@ -53,6 +53,10 @@ test("Claude Code runner image installs the patch bridge's whole relative import
     }
   }
   assert.ok(closure.has("lib/analysis-execution-telemetry.mjs"));
+  // #2621 P5: the helpers shared with the analysis bridge, and the redaction
+  // rule the patch bridge now imports instead of carrying a copy.
+  assert.ok(closure.has("lib/claude-bridge-core.mjs"));
+  assert.ok(closure.has("lib/secret-redaction.mjs"));
   for (const rel of closure) {
     assert.match(
       claudeCodeDockerfile,

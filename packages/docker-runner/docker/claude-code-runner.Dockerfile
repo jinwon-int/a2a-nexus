@@ -59,6 +59,8 @@ RUN set -eux; \
   install -m 0755 packages/broker/scripts/lib/analysis-execution-telemetry.mjs /opt/a2a-broker/scripts/lib/analysis-execution-telemetry.mjs; \
   install -m 0755 packages/broker/scripts/lib/patch-pr-metadata.mjs /opt/a2a-broker/scripts/lib/patch-pr-metadata.mjs; \
   install -m 0755 packages/broker/scripts/lib/source-carriers.mjs /opt/a2a-broker/scripts/lib/source-carriers.mjs; \
+  install -m 0755 packages/broker/scripts/lib/claude-bridge-core.mjs /opt/a2a-broker/scripts/lib/claude-bridge-core.mjs; \
+  install -m 0755 packages/broker/scripts/lib/secret-redaction.mjs /opt/a2a-broker/scripts/lib/secret-redaction.mjs; \
   node --input-type=module -e "import('/opt/a2a-broker/scripts/claude-a2a-patch-bridge.mjs')"; \
   rm -rf /tmp/a2a-nexus
 

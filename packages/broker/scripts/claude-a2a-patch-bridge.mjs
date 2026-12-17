@@ -13,9 +13,10 @@
 //                   expects GitHub evidence (prUrl / doneCommentUrl / blockCommentUrl).
 //   - ANALYSIS mode: behaves IDENTICALLY to claude-a2a-analysis-bridge.mjs (read-only).
 //
-// The analysis-mode logic/helpers below are a faithful copy of
-// claude-a2a-analysis-bridge.mjs (its helpers are not exported), so analysis output
-// schema and recovery behavior are preserved with no regression.
+// The helpers both Claude bridges carried verbatim are shared from
+// lib/claude-bridge-core.mjs (#2621 P5). The rest of the analysis-mode logic below
+// is a copy of claude-a2a-analysis-bridge.mjs (its helpers are not exported), so
+// analysis output schema and recovery behavior are preserved with no regression.
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -42,6 +43,21 @@ import {
   claudeInvocationModelTelemetry,
 } from "./lib/claude-model-telemetry.mjs";
 import { truncateUtf16Safe, truncateUtf8ToBytesSafe } from "./lib/utf8-byte-budget.mjs";
+import {
+  childOutputExcerpt,
+  extractBalancedJsonObjects,
+  findAnalysisJson,
+  firstSentence,
+  hasExplicitAnalysisJsonShape,
+  killProcessGroup,
+  parseArgs,
+  parseJsonCandidate,
+  positiveInteger,
+  proseAnalysisFromClaudeText,
+  safeText,
+  sanitizeSessionSegment,
+} from "./lib/claude-bridge-core.mjs";
+import { redactSecrets } from "./lib/secret-redaction.mjs";
 import { issueLinkLine, parsePatchPrMetadata } from "./lib/patch-pr-metadata.mjs";
 import {
   claudeExecutionTelemetry,
@@ -52,16 +68,6 @@ import {
 // ---------------------------------------------------------------------------
 // Process-tree timeout / session-isolation hardening (issue #1129)
 // ---------------------------------------------------------------------------
-
-// Kill an entire process group. On Linux, a negative pid sends the signal to
-// every process in the process group whose PGID is |pid|.
-function killProcessGroup(pid, signal = "SIGKILL") {
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    // Process group may already be gone; that's safe.
-  }
-}
 
 // Spawn a child with its own process group (detached) and a hard timeout.
 // When the timeout fires, the ENTIRE process group is killed.
@@ -133,71 +139,6 @@ function spawnWithProcessGroupKill(bin, args, opts) {
       }, timeoutMs);
     }
   });
-}
-
-// Sanitize the session id into a safe directory segment.
-function sanitizeSessionSegment(id) {
-  return safeText(id).replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 64) || "default";
-}
-
-function safeText(value, fallback = "") {
-  if (value === undefined || value === null) return fallback;
-  return String(value);
-}
-
-// Failure excerpt that keeps BOTH streams. Using stderr-or-stdout loses the
-// real failure detail whenever stderr carries only an informational warning
-// (observed: Claude CLI "no stdin data received" warning masking the actual
-// exit-1 cause across repeated environment-class failures on one worker class).
-function childOutputExcerpt(child, perStreamLimit = 2000) {
-  const parts = [];
-  const stderrText = safeText(child.stderr).trim();
-  const stdoutText = safeText(child.stdout).trim();
-  if (stderrText) parts.push(`stderr: ${truncateUtf16Safe(stderrText, perStreamLimit)}`);
-  if (stdoutText) parts.push(`stdout: ${truncateUtf16Safe(stdoutText, perStreamLimit)}`);
-  return parts.join("\n") || "no output captured";
-}
-
-// Redact token-shaped strings and common auth assignments from any text we emit.
-// #2256 A4: one generic rule for both Claude bridges. Known token formats are
-// matched explicitly (GitHub, sk-/xai-, sm_, AWS AKIA, z.ai hex.key); the
-// generic fallback redacts word-bounded runs of 24+ token characters but keeps
-// 40/64 lower-case hex digests (commit SHAs, sha256), which are evidence
-// (trade-off: a prefix-less lower-case 40-hex secret is not caught here), plus
-// 24+ char mixed-case+digit runs without hyphens. The former patch-bridge {20,} fallback also redacted ordinary
-// identifiers (e.g. `claude-a2a-patch-bridge`) and SHAs in Block evidence.
-function redactSecrets(value) {
-  return safeText(value)
-    .replace(/gh[pousr]_[A-Za-z0-9_]+/g, "[redacted-token]")
-    .replace(/github_pat_[A-Za-z0-9_]+/g, "[redacted-token]")
-    .replace(/\b(?:sk|xai)-[A-Za-z0-9_-]{20,}/g, "[redacted-token]")
-    .replace(/\bsm_[A-Za-z0-9_-]{20,}/g, "[redacted-token]")
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[redacted-token]")
-    .replace(/\b[0-9a-f]{32}\.[A-Za-z0-9]{16}\b/g, "[redacted-token]")
-    .replace(/\b(Authorization\s*[:=]\s*Bearer\s+)[^\s"']+/gi, "$1[redacted]")
-    .replace(/\b(BROKER_EDGE_SECRET|A2A_EDGE_SECRET|EDGE_SECRET|TOKEN|SECRET|API[_-]?KEY|PASSWORD)=\S+/gi, "$1=[redacted]")
-    // Whole-run generic fallback (a run is bounded by non-[\w-]) from 24 chars
-    // (#2287: a {32,} floor let 24–31 char hyphenated base64url tokens slip
-    // past the `\b`-bounded rule below). Kept: 40/64 lower-case hex digests,
-    // camelCase/PascalCase words (each word 3+ letters, e.g.
-    // `validateBrokerStartupSecurity`), and kebab/snake identifiers (task ids,
-    // constants) whose segments are each <= 20 chars and either single-case or
-    // camelCase words. A segment that mixes upper and lower case any other way
-    // (`wOc`, `TIrJRyUSdR`) marks a base64url token such as a Telegram bot
-    // token that happens to contain `-`/`_`.
-    .replace(/(?<![\w-])[A-Za-z0-9_-]{24,}(?![\w-])/g, (run) => {
-      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(run)) return run;
-      const camelWords = (segment) => /^(?:[a-z]{2,}|[A-Z][a-z]{2,})(?:[A-Z][a-z]{2,})+$/.test(segment);
-      const segments = run.split(/[-_]+/).filter(Boolean);
-      const identifierLike = segments.length === 1
-        ? camelWords(segments[0])
-        : segments.length >= 2 && segments.every((segment) => segment.length <= 20
-          && (!(/[A-Z]/.test(segment) && /[a-z]/.test(segment)) || camelWords(segment)));
-      return identifierLike ? run : "[redacted-secret-like]";
-    })
-    // Shorter opaque tokens: 24+ chars with upper, lower AND digit and no
-    // hyphen (identifiers/task ids carry hyphens; SHAs have no upper case).
-    .replace(/\b(?=[A-Za-z0-9_]*[A-Z])(?=[A-Za-z0-9_]*[a-z])(?=[A-Za-z0-9_]*\d)[A-Za-z0-9_]{24,}\b/g, "[redacted-secret-like]");
 }
 
 const SAFE_CHILD_ENV_KEYS = new Set([
@@ -316,28 +257,6 @@ function readBridgeMessage(flags) {
     die("--message-file is not valid UTF-8");
   }
   return "";
-}
-
-function parseArgs(argv) {
-  const flags = { subcommand: argv[2] };
-  for (let i = 3; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (!arg.startsWith("--")) continue;
-    const key = arg.slice(2);
-    if (key === "json" || key === "local") {
-      flags[key] = true;
-      continue;
-    }
-    flags[key] = argv[i + 1];
-    i += 1;
-  }
-  return flags;
-}
-
-function positiveInteger(value, fallback) {
-  const n = Number(value);
-  if (Number.isInteger(n) && n > 0) return n;
-  return fallback;
 }
 
 const CLAUDE_TURN_BUDGET_DEFAULTS = Object.freeze({
@@ -611,162 +530,9 @@ function normalizeStringArray(value) {
 // the source helpers are not exported, and that bridge must remain unmodified).
 // ---------------------------------------------------------------------------
 
-function extractBalancedJsonObjects(text) {
-  const candidates = [];
-  let start = -1;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (ch === "{") {
-      if (depth === 0) start = i;
-      depth += 1;
-      continue;
-    }
-    if (ch === "}" && depth > 0) {
-      depth -= 1;
-      if (depth === 0 && start >= 0) {
-        candidates.push(text.slice(start, i + 1));
-        start = -1;
-      }
-    }
-  }
-  return candidates;
-}
-
-function parseJsonCandidate(text) {
-  const trimmed = safeText(text).trim();
-  if (!trimmed) throw new Error("empty JSON text");
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const candidates = extractBalancedJsonObjects(trimmed);
-    for (let i = candidates.length - 1; i >= 0; i -= 1) {
-      try {
-        return JSON.parse(candidates[i]);
-      } catch {
-        // try the previous candidate
-      }
-    }
-    throw new Error("no parseable JSON object");
-  }
-}
-
 // ===========================================================================
 // ANALYSIS MODE (identical behavior to claude-a2a-analysis-bridge.mjs)
 // ===========================================================================
-
-function hasExplicitAnalysisJsonShape(value) {
-  return Boolean(
-    value &&
-      typeof value === "object" &&
-      !Array.isArray(value) &&
-      typeof value.status === "string" &&
-      typeof value.summary === "string" &&
-      Array.isArray(value.findings) &&
-      Array.isArray(value.risks) &&
-      Array.isArray(value.recommendations) &&
-      Array.isArray(value.evidenceRefs),
-  );
-}
-
-function looksJsonLikeText(value) {
-  const trimmed = safeText(value).trim();
-  return trimmed.startsWith("{") || trimmed.startsWith("[") || /^```json\b/i.test(trimmed);
-}
-
-function firstSentence(text, max = 240) {
-  // #2533 review: a non-finite or < 1 max falls back to the default.
-  const limit = Number.isFinite(max) && max >= 1 ? max : 240;
-  const compact = safeText(text).replace(/\s+/g, " ").trim();
-  if (compact.length <= limit) return compact;
-  return `${truncateUtf16Safe(compact, limit - 1).trim()}…`;
-}
-
-function isProbablyClaudeErrorText(text) {
-  return /\b(error|failed|failure|auth|authentication|permission denied|unauthorized|cancelled|canceled|timeout|rate limit)\b/i.test(safeText(text));
-}
-
-function collectClaudeTextPayloads(value, source = "stdout", depth = 0) {
-  if (depth > 8 || value === undefined || value === null) return [];
-  if (typeof value === "string") {
-    const text = value.trim();
-    return text ? [{ source, text }] : [];
-  }
-  if (Array.isArray(value)) {
-    return value.flatMap((entry, index) => collectClaudeTextPayloads(entry, `${source}[${index}]`, depth + 1));
-  }
-  if (typeof value !== "object") return [];
-
-  const prioritized = [
-    ["result", value.result],
-    ["text", value.text],
-    ["content", value.content],
-    ["message", value.message],
-    ["response", value.response],
-    ["output", value.output],
-    ["value", value.value],
-  ];
-  return prioritized.flatMap(([key, child]) => collectClaudeTextPayloads(child, source === "stdout" ? key : `${source}.${key}`, depth + 1));
-}
-
-function findAnalysisJson(value, depth = 0) {
-  if (depth > 8 || value === undefined || value === null) return null;
-  if (hasExplicitAnalysisJsonShape(value)) return value;
-  if (typeof value === "string") {
-    if (!value.trim()) return null;
-    try {
-      const parsed = parseJsonCandidate(value);
-      return findAnalysisJson(parsed, depth + 1);
-    } catch {
-      return null;
-    }
-  }
-  if (Array.isArray(value)) {
-    for (const entry of value) {
-      const found = findAnalysisJson(entry, depth + 1);
-      if (found) return found;
-    }
-    return null;
-  }
-  if (typeof value === "object") {
-    for (const key of ["result", "content", "message", "text", "response", "output", "value", "payloads", "messages"]) {
-      const found = findAnalysisJson(value[key], depth + 1);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-function proseAnalysisFromClaudeText(outer) {
-  for (const { source, text } of collectClaudeTextPayloads(outer)) {
-    const trimmed = text.trim();
-    if (trimmed.length < 20) continue;
-    if (looksJsonLikeText(trimmed)) continue;
-    if (isProbablyClaudeErrorText(trimmed)) continue;
-    return {
-      status: "done",
-      summary: firstSentence(trimmed),
-      findings: [trimmed],
-      risks: ["Claude Code CLI returned natural-language analysis instead of strict JSON; the bridge recovered it as prose so a substantive lane is not dropped."],
-      recommendations: ["Tighten the Claude Code worker prompt/output contract so future lanes emit strict analysis JSON directly."],
-      evidenceRefs: [`claude-code:${source.split(".")[0]}`],
-      recoverySource: "claude_result_text",
-    };
-  }
-  return null;
-}
 
 function extractAnalysisJsonFromClaudeOutput(stdout) {
   const outer = parseJsonCandidate(stdout);
