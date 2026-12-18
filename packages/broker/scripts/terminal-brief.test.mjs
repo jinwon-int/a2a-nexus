@@ -19,13 +19,30 @@ const RUNNER = join(HERE, "terminal-brief.mjs");
 const manifest = JSON.parse(readFileSync(join(HERE, "terminal-brief-manifest.json"), "utf8"));
 const pkg = JSON.parse(readFileSync(join(HERE, "..", "package.json"), "utf8"));
 
-test("manifest covers exactly the 59 retired terminal-brief approval tools", () => {
-  const names = Object.keys(manifest.tools);
-  assert.equal(names.length, 59, `expected 59 tools, got ${names.length}`);
-  // Spot-check the three sub-families are all present.
-  assert.ok(names.includes("terminal_brief_approval_request"));
-  assert.ok(names.includes("terminal_brief_sidecar_dry_run_gate"));
-  assert.ok(names.includes("terminal_receipt_gap_matrix"));
+test("manifest lists exactly the 18 current terminal-brief tools (#1791, #2481)", () => {
+  // #1791 cut the manifest from 59 tools to 22 and #2481 from 22 to 18.
+  // Pin the full current set so a further retirement updates this list on purpose.
+  assert.deepEqual(Object.keys(manifest.tools).sort(), [
+    "broker_terminal_receipt_parity",
+    "closeout_release_report",
+    "command_center_closeout_checklist",
+    "terminal_brief_activation_report",
+    "terminal_brief_approval_dispatch",
+    "terminal_brief_approval_executor",
+    "terminal_brief_approval_receipt_ingestor",
+    "terminal_brief_approval_request",
+    "terminal_brief_auto_closeout_planner",
+    "terminal_brief_closeout_gate",
+    "terminal_brief_completion_watcher",
+    "terminal_brief_final_count_closeout",
+    "terminal_brief_finalizer_approval_status",
+    "terminal_brief_finalizer_handoff",
+    "terminal_brief_finalizer_workflow",
+    "terminal_brief_sidecar_integration_rehearsal",
+    "terminal_receipt_closeout_report",
+    "terminal_receipt_gap_matrix",
+  ]);
+  assert.ok(!("terminal_brief_sidecar_dry_run_gate" in manifest.tools), "retired by #1791");
 });
 
 test("every manifest entry points at an existing wrapper script", () => {
@@ -78,16 +95,20 @@ test("unknown tool fails closed with exit 2", () => {
 test("dispatch passes argv, stdio, and the wrapper's exit code through (--no-build)", () => {
   // Wrappers exit non-zero with a usage error when required args are
   // missing — a convenient no-side-effect probe of passthrough semantics.
+  // closeout_release_report needs no build and writes nothing; its usage
+  // error exits 2, the same code as the runner's own "unknown tool", so the
+  // stderr check below proves the wrapper actually ran.
   const direct = spawnSync(
     process.execPath,
-    [join(HERE, "terminal-brief-sidecar-dry-run-gate.mjs")],
+    [join(HERE, "closeout-release-report.mjs")],
     { encoding: "utf8" },
   );
   const viaRunner = spawnSync(
     process.execPath,
-    [RUNNER, "--no-build", "terminal_brief_sidecar_dry_run_gate"],
+    [RUNNER, "--no-build", "closeout_release_report"],
     { encoding: "utf8" },
   );
   assert.equal(viaRunner.status, direct.status);
   assert.equal(viaRunner.stderr, direct.stderr);
+  assert.match(direct.stderr, /closeout-release-report: usage/);
 });
