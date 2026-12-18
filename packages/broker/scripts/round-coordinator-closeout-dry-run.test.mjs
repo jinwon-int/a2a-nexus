@@ -369,11 +369,15 @@ describe("renderEnhancedCloseoutBundle", () => {
 describe("CLI invocation (subprocess)", () => {
   const script = "scripts/round-coordinator-closeout-dry-run.mjs";
   const fixturesDir = "fixtures/round-coordinator-closeout";
+  // The fixtures date from 2026-05-26/27. Without --now the CLI judges lane
+  // deadlines against the wall clock, so every fixture case passes a fixed
+  // time inside that window (#2659).
+  const FIXTURE_NOW = "2026-05-26T15:00:00.000Z";
 
   it("exits 0 with all-complete fixture", async () => {
     const { execFileSync } = await import("node:child_process");
     const stdout = execFileSync("node", [
-      script, "--input", `${fixturesDir}/all-complete.json`, "--json",
+      script, "--input", `${fixturesDir}/all-complete.json`, "--now", FIXTURE_NOW, "--json",
     ], { encoding: "utf8", cwd: process.cwd() });
     const output = JSON.parse(stdout);
     equal(output.summary.totalLanes, 3);
@@ -385,7 +389,7 @@ describe("CLI invocation (subprocess)", () => {
   it("exits 0 with mixed-states fixture (1/4 completed)", async () => {
     const { execFileSync } = await import("node:child_process");
     const stdout = execFileSync("node", [
-      script, "--input", `${fixturesDir}/mixed-states.json`, "--json",
+      script, "--input", `${fixturesDir}/mixed-states.json`, "--now", FIXTURE_NOW, "--json",
     ], { encoding: "utf8", cwd: process.cwd() });
     const output = JSON.parse(stdout);
     equal(output.summary.totalLanes, 4);
@@ -398,7 +402,7 @@ describe("CLI invocation (subprocess)", () => {
   it("exits 0 with empty-no-tasks fixture (all pending)", async () => {
     const { execFileSync } = await import("node:child_process");
     const stdout = execFileSync("node", [
-      script, "--input", `${fixturesDir}/empty-no-tasks.json`, "--json",
+      script, "--input", `${fixturesDir}/empty-no-tasks.json`, "--now", FIXTURE_NOW, "--json",
     ], { encoding: "utf8", cwd: process.cwd() });
     const output = JSON.parse(stdout);
     equal(output.summary.totalLanes, 5);
@@ -422,7 +426,7 @@ describe("CLI invocation (subprocess)", () => {
   it("exits 0 with --validate-only flag", async () => {
     const { execFileSync } = await import("node:child_process");
     const stdout = execFileSync("node", [
-      script, "--input", `${fixturesDir}/all-complete.json`, "--validate-only",
+      script, "--input", `${fixturesDir}/all-complete.json`, "--now", FIXTURE_NOW, "--validate-only",
     ], { encoding: "utf8", cwd: process.cwd() });
     const parsed = JSON.parse(stdout);
     equal(parsed.valid, true);
@@ -461,7 +465,7 @@ describe("CLI invocation (subprocess)", () => {
   it("(--json) emits workerbeta lane with PR evidence in all-complete", async () => {
     const { execFileSync } = await import("node:child_process");
     const stdout = execFileSync("node", [
-      script, "--input", `${fixturesDir}/all-complete.json`, "--json",
+      script, "--input", `${fixturesDir}/all-complete.json`, "--now", FIXTURE_NOW, "--json",
     ], { encoding: "utf8", cwd: process.cwd() });
     const output = JSON.parse(stdout);
     const workerbetaLane = output.lanes.find((l) => l.workerId === "workerbeta");
@@ -473,7 +477,7 @@ describe("CLI invocation (subprocess)", () => {
   it("(--json) includes safety disclaimer", async () => {
     const { execFileSync } = await import("node:child_process");
     const stdout = execFileSync("node", [
-      script, "--input", `${fixturesDir}/all-complete.json`, "--json",
+      script, "--input", `${fixturesDir}/all-complete.json`, "--now", FIXTURE_NOW, "--json",
     ], { encoding: "utf8", cwd: process.cwd() });
     const output = JSON.parse(stdout);
     ok(output.approvalSensitiveActionsExcluded.length > 0);
@@ -483,7 +487,7 @@ describe("CLI invocation (subprocess)", () => {
   it("(--markdown) output contains safety gates for all-complete", async () => {
     const { execFileSync } = await import("node:child_process");
     const stdout = execFileSync("node", [
-      script, "--input", `${fixturesDir}/all-complete.json`, "--markdown",
+      script, "--input", `${fixturesDir}/all-complete.json`, "--now", FIXTURE_NOW, "--markdown",
     ], { encoding: "utf8", cwd: process.cwd() });
     ok(stdout.includes("Safety Gates"));
     ok(stdout.includes("GitHub comment/close/merge"));
@@ -493,7 +497,7 @@ describe("CLI invocation (subprocess)", () => {
   it("(--markdown) output shows mixed states for mixed-states fixture", async () => {
     const { execFileSync } = await import("node:child_process");
     const stdout = execFileSync("node", [
-      script, "--input", `${fixturesDir}/mixed-states.json`, "--markdown",
+      script, "--input", `${fixturesDir}/mixed-states.json`, "--now", FIXTURE_NOW, "--markdown",
     ], { encoding: "utf8", cwd: process.cwd() });
     ok(stdout.includes("🚫")); // blocked
     ok(stdout.includes("⚠️")); // stale
@@ -506,7 +510,7 @@ describe("CLI invocation (subprocess)", () => {
   it("(--markdown) output shows zero completed for empty-no-tasks", async () => {
     const { execFileSync } = await import("node:child_process");
     const stdout = execFileSync("node", [
-      script, "--input", `${fixturesDir}/empty-no-tasks.json`, "--markdown",
+      script, "--input", `${fixturesDir}/empty-no-tasks.json`, "--now", FIXTURE_NOW, "--markdown",
     ], { encoding: "utf8", cwd: process.cwd() });
     ok(stdout.includes("0/5 lanes completed"));
   });
