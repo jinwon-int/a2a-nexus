@@ -21,10 +21,6 @@
       "kind": "pending-registration",
       "reason": "No CI job runs it. The #2656 name-based recount counted it as run only because test/conformance/public-readiness-scan.test.mjs in scripts/release-gate-manifest.json has the same file name. Passed offline twice (43/43)."
     },
-    "scripts/round-coordinator-closeout-dry-run.test.mjs": {
-      "kind": "fails-on-main",
-      "reason": "Fails on main (3/52): its CLI cases run without --now, and the fixture lane timeouts (2026-05) are past, so the pending lanes are no longer reported missing (expected 5, got 0). Only the npm alias test:round_coordinator_closeout_dry_run names it. Tracked in #2659."
-    },
     "scripts/terminal-brief-activation-report.test.mjs": {
       "kind": "pending-registration",
       "reason": "No CI job runs it: only the broker npm alias test:terminal_brief_activation_report names it. Passed offline twice (6/6). Outside the 17 files #2656 approved for registration."
