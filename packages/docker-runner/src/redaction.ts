@@ -88,6 +88,20 @@ export function redactAndBound(value: string, limit = RESULT_STREAM_LIMIT): stri
   return boundRedacted(redactSecrets(value), limit);
 }
 
+/** One record of a writeSet item the bridge left out, as its pathListItems writes it. */
+const WRITE_SET_VIOLATION_PATTERN = /^subagentReport\.entries\[\d{1,4}\]\.writeSet(?:\[\d{1,6}\])?: [a-z-]{1,16}$/;
+
+/**
+ * The writeSet records among a bridge answer's `contractViolations` (#2621
+ * P6), for the structured helper report. Only a position and a kind in this
+ * fixed form pass, at most 100 of them; any other text stays in the container.
+ */
+export function writeSetViolations(value: unknown): { contractViolations?: string[] } {
+  if (!Array.isArray(value)) return {};
+  const entries = value.filter((entry): entry is string => typeof entry === "string" && WRITE_SET_VIOLATION_PATTERN.test(entry));
+  return entries.length ? { contractViolations: entries.slice(0, 100) } : {};
+}
+
 /**
  * Bound a stream that redactSecrets already covered (e.g. at capture time in
  * container-retry) without re-running the redaction regex passes. Callers must

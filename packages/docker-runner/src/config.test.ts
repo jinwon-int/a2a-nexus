@@ -1989,7 +1989,9 @@ test("claude-code patch mode: normal non-fanout lane is agentic; deterministic a
 test("claude-code preflight projection exposes canonical defaults, explicit sources, and fanout cap without env contents", () => {
   const defaults = projectClaudeCodeTurnBudgets({});
   assert.equal(defaults.activePatchMode, "agentic");
-  assert.deepEqual(defaults.analysis, { effectiveMaxTurns: 80, source: "canonical_default" });
+  // #2621 P6: the patch bridge has no analysis mode, so nothing projects or exports a budget for one.
+  assert.equal("analysis" in defaults, false);
+  assert.doesNotMatch(buildClaudeCodePatchCommandScript({ A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS: "12" }), /A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS/);
   assert.deepEqual(defaults.agenticPatch, { effectiveMaxTurns: 80, source: "canonical_default" });
   assert.deepEqual(defaults.deterministicSingleShot, { effectiveMaxTurns: 6, source: "canonical_default" });
   assert.deepEqual(defaults.fanoutPatch, {

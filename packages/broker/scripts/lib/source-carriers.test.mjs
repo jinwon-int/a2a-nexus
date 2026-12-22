@@ -7,10 +7,15 @@ import {
   CONTRACT_VIOLATIONS_MAX,
   collectSourceCarrierItems,
   normalizeAnalysisLists,
+  normalizeAnalysisStatus,
+  normalizePatchLists,
   normalizeSourceCarrierFile,
+  pathListItems,
+  rejectedValueLabel,
   sourceCarrierContent,
   sourceCarrierPath,
   sourceCarrierStatsFromEnv,
+  trimmedText,
 } from "./source-carriers.mjs";
 
 test("source carrier helper normalizes all carriers and content fields including summary (#1272)", () => {
@@ -217,4 +222,103 @@ test("normalizeAnalysisLists never splits a surrogate pair at the item cap (#261
   const [text] = normalizeAnalysisLists({ findings: [item] }).findings;
   assert.equal(/[\ud800-\udbff]…$/.test(text), false, "no lone high surrogate before the ellipsis");
   assert.equal(text.endsWith("a…"), true);
+});
+
+// --- one status rule, patch lists (#2621 P6) ---
+
+test("trimmedText takes only non-blank strings, trimmed (#2621 P6)", () => {
+  assert.equal(trimmedText("  a b \n"), "a b");
+  for (const value of ["", "   ", undefined, null, 0, 42, true, {}, ["x"]]) {
+    assert.equal(trimmedText(value, "fallback"), "fallback", JSON.stringify(value) ?? "undefined");
+  }
+  assert.equal(trimmedText(undefined), "");
+});
+
+test("the handler and the other bridges read text with trimmedText, never with the Claude bridges' stringText (#2621 P6)", () => {
+  for (const file of ["../a2a-task-handler.mjs", "../hermes-a2a-analysis-bridge.mjs", "../danso-a2a-analysis-bridge.mjs", "../piri-a2a-analysis-bridge.mjs", "./analysis-source-bundle.mjs"]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.equal(source.split("trimmedText as safeText").length, 2, `${file}: one import of the shared reader`);
+    assert.doesNotMatch(source, /\bstringText\b|\b(?:function|const|let|var)\s+safeText\b/, `${file}: no second meaning of safeText`);
+  }
+});
+
+test("normalizeAnalysisStatus knows done, blocked and the two old spellings, and nothing else (#2621 P6)", () => {
+  for (const [raw, expected] of [
+    ["done", "done"], ["DONE", "done"], [" Done\n", "done"],
+    ["blocked", "blocked"], ["Blocked", "blocked"], ["block", "blocked"], ["BLOCK", "blocked"],
+    ["source_blocked", "blocked"], ["Source_Blocked", "blocked"],
+  ]) {
+    assert.equal(normalizeAnalysisStatus(raw), expected, raw);
+  }
+  // Never `done`: neither a word that reads like it, nor a missing, blank or
+  // non-string status, nor the schema line echoed back.
+  for (const raw of ["complete", "completed", "success", "ok", "partial", "failed", "source-blocked", "done|blocked", "done.", "", "  ", undefined, null, true, 1, {}, ["done"], "constructor", "__proto__"]) {
+    assert.equal(normalizeAnalysisStatus(raw), undefined, JSON.stringify(raw) ?? "undefined");
+  }
+});
+
+test("rejectedValueLabel shows a short plain value and otherwise only the kind (#2621 P6)", () => {
+  for (const [raw, expected] of [
+    ["complete", "complete"], [" In_Progress ", "In_Progress"], ["done|blocked", "done|blocked"], ["부분 완료", "부분 완료"],
+    [undefined, "undefined"], [null, "null"], [3, "number"], [false, "boolean"], [{ a: 1 }, "object"], [["done"], "array"],
+    ["", "string"], ["   ", "string"], ["line\nbreak", "string"], ["findings[0]: object", "string"], ["<script>", "string"],
+    ["a".repeat(23), "a".repeat(23)], ["a".repeat(24), "string"],
+  ]) {
+    assert.equal(rejectedValueLabel(raw), expected, JSON.stringify(raw) ?? "undefined");
+  }
+});
+
+test("normalizePatchLists keeps tests and risks as text and filesChanged as paths only (#2621 P6)", () => {
+  const result = normalizePatchLists({
+    tests: [" npm test ", { cmd: "npm run lint", passed: true }, null, ""],
+    filesChanged: ["  src/a.ts ", { path: "src/b.ts" }, ["src/c.ts"], 7, null, "", "[object Object]", "src/d.ts"],
+    risks: [{ risk: "flaky" }],
+    contractViolations: ["tests[9]: object"],
+  });
+  assert.deepEqual(result, {
+    tests: ["npm test", '{"cmd":"npm run lint","passed":true}'],
+    filesChanged: ["src/a.ts", "src/d.ts"],
+    risks: ['{"risk":"flaky"}'],
+    contractViolations: [
+      "filesChanged[1]: object",
+      "filesChanged[2]: array",
+      "filesChanged[3]: number",
+      "filesChanged[4]: null",
+      "filesChanged[6]: object-text",
+      "tests[1]: object",
+      "tests[2]: null",
+      "risks[0]: object",
+    ],
+  });
+});
+
+test("normalizePatchLists: a field that is not an array is text for tests and risks, never a path (#2621 P6)", () => {
+  assert.deepEqual(normalizePatchLists({ tests: "npm test", filesChanged: "src/a.ts", risks: { risk: "x" } }), {
+    tests: ["npm test"],
+    filesChanged: [],
+    risks: ['{"risk":"x"}'],
+    contractViolations: ["filesChanged: string", "tests: string", "risks: object"],
+  });
+  for (const empty of [undefined, null, {}, { tests: null, filesChanged: undefined }]) {
+    assert.deepEqual(normalizePatchLists(empty), { tests: [], filesChanged: [], risks: [] });
+  }
+});
+
+test("pathListItems records under the given label and takes no writable text from odd items (#2621 P6)", () => {
+  const violations = [];
+  assert.deepEqual(pathListItems(["docs/a.md", { path: "docs/b.md" }], "subagentReport.entries[2].writeSet", violations), ["docs/a.md"]);
+  assert.deepEqual(pathListItems({ 0: "docs/a.md" }, "subagentReport.entries[3].writeSet", violations), []);
+  assert.deepEqual(violations, ["subagentReport.entries[2].writeSet[1]: object", "subagentReport.entries[3].writeSet: object"]);
+  // The entries a patch bridge records this way pass the handler's filter.
+  assert.deepEqual(normalizePatchLists({}, violations).contractViolations, violations);
+});
+
+test("upstream entries never carry a status; the caller's own entries come first and survive the cap (#2621 P6)", () => {
+  assert.equal(Object.hasOwn(normalizeAnalysisLists({}, ["status: done", "status: anything"]), "contractViolations"), false);
+  assert.equal(Object.hasOwn(normalizePatchLists({}, ["status: done", "subagentReport.entries[x].writeSet[0]: object", "writeSet[0]: object"]), "contractViolations"), false);
+  const many = Array.from({ length: CONTRACT_VIOLATIONS_MAX + 5 }, (_, index) => `findings[${index}]: object`);
+  const { contractViolations } = normalizeAnalysisLists({}, many, ["status: complete"]);
+  assert.equal(contractViolations.length, CONTRACT_VIOLATIONS_MAX);
+  assert.equal(contractViolations[0], "status: complete");
+  assert.equal(contractViolations.at(-1), "... 7 more");
 });

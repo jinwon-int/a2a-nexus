@@ -74,7 +74,7 @@ Docker boundary, lifecycle-command guard, role instructions, disjoint write-set
 rule, and single finalizer therefore remain the operative safety controls.
 
 > **The `claude-code` runner image is single-shot by design.** It runs the
-> deterministic patch/analysis bridge (`claude-a2a-patch-bridge.mjs`,
+> deterministic patch bridge (`claude-a2a-patch-bridge.mjs`,
 > `A2A_CLAUDE_CODE_PATCH_MODE=single-shot`) with **no `Task`/Agent tool** and
 > does **not** consume `A2A_CONTAINED_SUBAGENTS_*` — so it never spawns helpers,
 > even with the flag on. Contained fanout here applies to the OpenClaw, Hermes,

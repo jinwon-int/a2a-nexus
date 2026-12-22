@@ -1019,3 +1019,15 @@ test("piri normalizeResponse keeps object list items and reports contractViolati
 	});
 	assert.equal(result.status, "done", "the status is not changed by a contract violation");
 });
+
+test("piri status: the two older spellings of blocked are accepted, anything else is rejected (#2621 P6)", () => {
+	const base = { findings: ["f"], risks: [], recommendations: [], evidenceRefs: ["#1"] };
+	for (const [status, expected] of [["done", "done"], [" Done ", "done"], ["BLOCKED", "blocked"], ["block", "blocked"], ["source_blocked", "blocked"]]) {
+		const result = __test.normalizeResponse({ ...base, status });
+		assert.equal(result.status, expected, status);
+		assert.equal(result.summary, expected === "blocked" ? "analysis blocked" : "analysis complete");
+	}
+	for (const [status, label] of [["maybe", "maybe"], [undefined, "undefined"], ["", "string"], [1, "number"]]) {
+		assert.throws(() => __test.normalizeResponse({ ...base, status }), { message: `piri response status must be done|blocked, got ${label}` });
+	}
+});

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5039,6 +5040,225 @@ process.stdout.write(JSON.stringify({ text: JSON.stringify(response) }) + "\\n")
     assert.deepEqual(output.recommendations, ["continue"]);
     assert.deepEqual(output.evidenceRefs, ["#2617"]);
     assert.deepEqual(output.contractViolations, ["findings[0]: object", "risks[0]: object", "risks[1]: object-text"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── #2621 P6: one status rule, patch result lists, patch-only patch bridge ───
+
+function analysisTask(id, extraPayload) {
+  return {
+    id,
+    intent: "analyze",
+    assignedWorkerId: "workerbeta",
+    message: "Analyze #2621",
+    payload: { mode: "github-read-only-validation", repo: "jinwon-int/a2a-nexus", issue: "#2621", sourceOnly: true, readOnlyValidation: true, noLive: true, noGitHubWrites: true, ...extraPayload },
+  };
+}
+
+function runAnalysisLane(bin, extraEnv = {}, extraPayload = {}) {
+  return handleTask(analysisTask("task-p6-analysis", extraPayload), {
+    PATH: process.env.PATH,
+    A2A_EXECUTOR_MODE: "builtin",
+    A2A_OPENCLAW_ANALYSIS_ENABLED: "1",
+    A2A_OPENCLAW_ANALYSIS_BIN: bin,
+    A2A_OPENCLAW_ANALYSIS_TIMEOUT_SEC: "5",
+    A2A_NODE_ID: "workerbeta",
+    ...extraEnv,
+  });
+}
+
+test("analysis status: an unknown or missing value reaches the task as blocked with its own record, never as done (#2621 P6)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "a2a-p6-status-"));
+  const bin = join(dir, "fake-bridge.mjs");
+  const lists = { findings: ["f"], risks: [], recommendations: [], evidenceRefs: ["#2621"] };
+  try {
+    for (const [status, analysisStatus, record] of [
+      ["done", "done"],
+      [" Done ", "done"],
+      ["BLOCKED", "blocked"],
+      ["block", "blocked"],
+      ["source_blocked", "blocked"],
+      ["completed", "blocked", "status: completed"],
+      ["success", "blocked", "status: success"],
+      [undefined, "blocked", "status: undefined"],
+      ["", "blocked", "status: string"],
+      [true, "blocked", "status: boolean"],
+      ["done, apart from three open points", "blocked", "status: string"],
+    ]) {
+      const response = {
+        ...lists, status, summary: "s",
+        // A bridge's own status record is not taken: only this handler writes one.
+        contractViolations: ["status: forged", "risks[3]: object"],
+        completion: { marked: true, at: "2026-12-22T00:00:00.000Z", reason: "analysis_json_parsed" },
+      };
+      writeHybridRunnerStub(bin, `process.stdout.write(JSON.stringify({ text: ${JSON.stringify(JSON.stringify(response))} }) + "\\n");`);
+      const result = runAnalysisLane(bin);
+      assert.equal(result.error, undefined, JSON.stringify(result.error));
+      const { output } = result.result;
+      assert.equal(output.analysisStatus, analysisStatus, String(status));
+      assert.deepEqual(output.contractViolations, [...(record ? [record] : []), "risks[3]: object"], String(status));
+      assert.equal(output.completion.marked, analysisStatus === "done", "a blocked lane is not marked completed");
+      assert.deepEqual(output.findings, ["f"], "the lane's evidence is kept");
+    }
+    // The record stays when a failed source projection turns the lane into an error.
+    const projected = { ...lists, status: "completed", summary: "s", sourceProjection: { quality: "insufficient" } };
+    writeHybridRunnerStub(bin, `process.stdout.write(JSON.stringify({ text: ${JSON.stringify(JSON.stringify(projected))} }) + "\\n");`);
+    const { error } = runAnalysisLane(bin);
+    assert.equal(error?.code, "source_projection_blocked");
+    assert.deepEqual(error.details.contractViolations, ["status: completed"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an analysis task on a worker whose only bridge is the Claude patch bridge fails closed (#2621 P6)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "a2a-p6-patch-only-"));
+  const claude = join(dir, "fake-claude.mjs");
+  const called = join(dir, "called");
+  // An answer the former analysis mode accepted.
+  const answer = { status: "done", summary: "s", findings: ["f"], risks: [], recommendations: [], evidenceRefs: ["#2621"] };
+  writeHybridRunnerStub(claude, `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(called)}, "1");
+process.stdout.write(JSON.stringify({ type: "result", result: ${JSON.stringify(JSON.stringify(answer))} }));`);
+  try {
+    // The second payload quotes a PR, which the bridge's message check reads as patch intent.
+    for (const payload of [{}, { prUrl: "https://github.com/jinwon-int/a2a-nexus/pull/1", focus: "Open a pull request? No: review it." }]) {
+      const result = runAnalysisLane(new URL("./claude-a2a-patch-bridge.mjs", import.meta.url).pathname, { HOME: dir, A2A_CLAUDE_CODE_BIN: claude }, payload);
+      assert.equal(result.result, undefined);
+      assert.equal(result.error?.code, "openclaw_analysis_failed");
+      assert.equal(result.error?.details?.exitCode, 2);
+      assert.equal(result.error?.details?.bridgeFailure?.code, "patch_bridge_wrong_intent");
+      assert.match(result.error?.message ?? "", /patch-only; use claude-a2a-analysis-bridge\.mjs/);
+      assert.equal(existsSync(called), false, "claude must not run");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const P6_PATCH_LISTS = {
+  tests: ["node --test -> pass", { command: "npm test", result: "pass" }],
+  filesChanged: ["README.md", { path: "src/b.ts" }, 7],
+  risks: "just one",
+};
+const P6_PATCH_OUTPUT = {
+  tests: ["node --test -> pass", '{"command":"npm test","result":"pass"}'],
+  filesChanged: ["README.md"],
+  risks: ["just one"],
+};
+const P6_PATCH_VIOLATIONS = ["filesChanged[1]: object", "filesChanged[2]: number", "tests[1]: object", "risks: string"];
+const pickPatchLists = (output) => ({ tests: output.tests, filesChanged: output.filesChanged, risks: output.risks });
+
+function runDockerLane(dir, runnerResult, payload = {}) {
+  const runner = join(dir, "fake-runner.mjs");
+  writeHybridRunnerStub(runner, `process.stdout.write(JSON.stringify(${JSON.stringify({
+    ok: true, status: "pr_opened", prUrl: "https://github.com/jinwon-int/a2a-nexus/pull/9989", branch: "p6-lists", ...runnerResult,
+  })}) + "\\n");`);
+  return handleTask(patchTask({ id: "task-p6-docker", payload }), { PATH: process.env.PATH, A2A_EXECUTOR_MODE: "docker", A2A_DOCKER_RUNNER_BIN: runner });
+}
+
+test("patch result lists: the host bridge lane keeps odd tests/risks as text and drops odd paths, all recorded (#2621 P6)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "a2a-p6-host-lists-"));
+  const bin = join(dir, "patch-bridge.mjs");
+  const run = (lists) => {
+    const response = { status: "pr_opened", summary: "s", prUrl: "https://github.com/jinwon-int/a2a-broker/pull/5", ...lists };
+    writeHybridRunnerStub(bin, `process.stdout.write(JSON.stringify({ payloads: [{ text: ${JSON.stringify(JSON.stringify(response))} }] }));`);
+    const result = handleTask(patchTask({ id: "task-p6-host" }), { PATH: process.env.PATH, A2A_EXECUTOR_MODE: "auto", OPENCLAW_BIN: bin, A2A_OPENCLAW_TIMEOUT_SEC: "5" });
+    assert.equal(result.error, undefined, JSON.stringify(result.error));
+    return result.result.output;
+  };
+  try {
+    const odd = run({ ...P6_PATCH_LISTS, contractViolations: ["subagentReport.entries[0].writeSet[1]: object", "status: forged", "free text"] });
+    assert.deepEqual(pickPatchLists(odd), P6_PATCH_OUTPUT);
+    assert.deepEqual(odd.contractViolations, ["subagentReport.entries[0].writeSet[1]: object", ...P6_PATCH_VIOLATIONS]);
+    const clean = run({ tests: ["t"], filesChanged: ["README.md"], risks: [] });
+    assert.deepEqual(pickPatchLists(clean), { tests: ["t"], filesChanged: ["README.md"], risks: [] });
+    assert.equal(Object.hasOwn(clean, "contractViolations"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("patch result lists: the docker lane records the runner's odd items and lifts the report's writeSet records (#2621 P6)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "a2a-p6-docker-lists-"));
+  const report = { count: 1, entries: [{ role: "implementer", id: "impl-1", writeSet: ["README.md"], status: "complete", output: "ok" }] };
+  const record = "subagentReport.entries[0].writeSet[1]: object";
+  const run = (runnerResult) => {
+    const result = runDockerLane(dir, runnerResult);
+    assert.equal(result.error, undefined, JSON.stringify(result.error));
+    return result.result.output;
+  };
+  try {
+    // A current runner passes the report on with the bridge's records inside it.
+    const direct = run({ ...P6_PATCH_LISTS, subagentReport: { ...report, contractViolations: [record] } });
+    assert.deepEqual(pickPatchLists(direct), P6_PATCH_OUTPUT);
+    assert.deepEqual(direct.contractViolations, [record, ...P6_PATCH_VIOLATIONS]);
+    assert.deepEqual(direct.subagentReport, report, "the records are not kept twice");
+
+    // Without that field the report comes from the bridge's envelope in stdout.
+    const text = JSON.stringify({ prUrl: "https://github.com/jinwon-int/a2a-nexus/pull/9989", subagentReport: report, contractViolations: [record] });
+    const fromStdout = run({ filesChanged: ["README.md"], stdout: JSON.stringify({ payloads: [{ text }] }) });
+    assert.deepEqual(fromStdout.contractViolations, [record]);
+    assert.deepEqual(fromStdout.subagentReport, report);
+
+    const clean = run({ filesChanged: ["README.md"], tests: ["t"], subagentReport: report });
+    assert.equal(Object.hasOwn(clean, "contractViolations"), false);
+    assert.deepEqual(clean.subagentReport, report);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hybrid lane: a left-out path entry fails closed, with a readable git worktree too (#2621 P6)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "a2a-p6-hybrid-paths-"));
+  const inScope = "packages/broker/src/core/store.ts";
+  const hybrid = { executionMode: "hybrid-subagent", subagentBudget: { max: 2, remaining: 1 }, declaredScope: { paths: ["packages/broker/src/**"] } };
+  const report = { count: 1, entries: [{ role: "implementer", id: "impl-1", writeSet: [], status: "complete", output: "ok" }] };
+  try {
+    for (const [runnerResult, records] of [
+      [{ filesChanged: [inScope, { path: "packages/runner/evil.ts" }] }, ["filesChanged[1]: object"]],
+      [{ filesChanged: inScope }, ["filesChanged: string"]],
+      [{ filesChanged: [inScope], subagentReport: { ...report, contractViolations: ["subagentReport.entries[0].writeSet[0]: object"] } }, ["subagentReport.entries[0].writeSet[0]: object"]],
+    ]) {
+      const { error, result } = runDockerLane(dir, runnerResult, hybrid);
+      assert.equal(result, undefined);
+      assert.equal(error?.code, "hybrid_declared_scope_violation", JSON.stringify(runnerResult));
+      assert.equal(error.details.reason, "unreadable_path_entries");
+      assert.deepEqual(error.details.contractViolations, records);
+    }
+
+    // Odd text items say nothing about paths.
+    const textOnly = runDockerLane(dir, { filesChanged: [inScope], tests: [{ command: "npm test" }] }, hybrid);
+    assert.equal(textOnly.error, undefined, JSON.stringify(textOnly.error));
+    assert.deepEqual(textOnly.result.output.contractViolations, ["tests[0]: object"]);
+
+    // The #1376 readback does not make up for it: a committed file is not in it.
+    const workDir = join(dir, "worktree");
+    const write = (path) => {
+      mkdirSync(join(workDir, path, ".."), { recursive: true });
+      writeFileSync(join(workDir, path), "// changed\n");
+    };
+    const git = (...args) => assert.equal(spawnSync("git", ["-C", workDir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args]).status, 0, args[0]);
+    mkdirSync(workDir);
+    git("init", "-q");
+    write("packages/runner/evil.ts");
+    git("add", ".");
+    git("commit", "-q", "-m", "out of scope");
+    write(inScope);
+    const readable = runDockerLane(dir, { workDir, filesChanged: [inScope] }, hybrid);
+    assert.equal(readable.error, undefined, JSON.stringify(readable.error));
+    const odd = { workDir, filesChanged: [inScope, { path: "packages/runner/evil.ts" }] };
+    const committed = runDockerLane(dir, odd, hybrid);
+    assert.equal(committed.error?.code, "hybrid_declared_scope_violation");
+    assert.deepEqual([committed.error.details.reason, committed.error.details.contractViolations], ["unreadable_path_entries", ["filesChanged[1]: object"]]);
+    // What the readback does see is still named.
+    writeFileSync(join(workDir, "packages/runner/evil.ts"), "// changed again\n");
+    const seen = runDockerLane(dir, odd, hybrid);
+    assert.equal(seen.error?.code, "hybrid_declared_scope_writepoint_violation");
+    assert.deepEqual(seen.error.details.outsideDeclaredScope, ["packages/runner/evil.ts"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

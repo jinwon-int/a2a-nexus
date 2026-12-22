@@ -17,7 +17,7 @@ import { sanitizeSourcePublicExecutionPreflight } from "./source-public-prefligh
 import { expandTask, resolveTemplate, buildTemplateExpansionEvidence } from "./task-templates.js";
 import { buildExecutionProof } from "./execution-proof.js";
 import { detectEmbeddedModelTimeoutNoFallback } from "./failure-classification.js";
-import { boundRedacted, redactAndBound, redactSecrets } from "./redaction.js";
+import { boundRedacted, redactAndBound, redactSecrets, writeSetViolations } from "./redaction.js";
 import {
   cleanupCodexCredentialRuntime,
   commitCodexCredentialRefresh,
@@ -204,7 +204,7 @@ function subagentReportFromPayloadObject(
         truncated,
       });
     }
-    return { count, entries };
+    return { count, entries, ...writeSetViolations(payload.contractViolations) };
 }
 
 export async function runTask(config: RunnerConfig, task: RunnerTask): Promise<RunnerResult> {
@@ -1431,11 +1431,10 @@ async function readArtifactJson<T>(
 function isClaudeTurnBudgetDiagnostic(value: unknown): value is RunnerClaudeTurnBudgetDiagnostic {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const entry = value as Record<string, unknown>;
-  const knownModes = new Set(["analysis", "agentic-patch", "deterministic-single-shot", "fanout-patch"]);
+  const knownModes = new Set(["agentic-patch", "deterministic-single-shot", "fanout-patch"]);
   const knownSources = new Set(["canonical_default", "explicit_override"]);
   const knownFailures = new Set(["max_turns", "claude_error", "bridge_error"]);
   const knownOverrideKeys = new Set([
-    "A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS",
     "A2A_CLAUDE_CODE_MAX_TURNS",
     "A2A_CLAUDE_CODE_DETERMINISTIC_MAX_TURNS",
     "A2A_CLAUDE_CODE_PATCH_MAX_TURNS",

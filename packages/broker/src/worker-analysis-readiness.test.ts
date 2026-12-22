@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { createWorkerConfigFromEnv, probeAnalysisArtifactReadiness } from "./worker.js";
 import { probeAnalysisHarnessPreflight, withAnalysisProbeMetadata } from "./workers/worker-metadata.js";
@@ -130,18 +131,37 @@ test("probe resolves A2A_DANSO_ANALYSIS_BIN first and classifies it as danso (#2
   }
 });
 
-test("intent-aware claude patch bridge serving analysis is consistent (#1895)", () => {
-  // The claude patch bridge serves analysis in a read-only mode by design, so
-  // a worker whose analysis handler IS the claude patch bridge is consistent.
-  const worker = workerRecord({
-    metadata: {
-      harness: "claude",
-      adapter: "claude-a2a-patch-bridge",
-      analysisHandlerPath: "/opt/a2a-broker-worker/scripts/claude-a2a-patch-bridge.mjs",
-    },
-  });
-  assert.equal(isWorkerSubstantiveAnalysisReady(worker), true);
-  assert.equal(workerAnalysisAdapterMismatch(worker.metadata), undefined);
+test("the label check compares runtimes only: a claude label on the claude patch bridge is no drift (#1895)", () => {
+  // That this bridge has no analysis mode (#2621 P6) is for the worker's own
+  // probe to find (`handler_is_patch_bridge`, next test), not for this check.
+  const metadata = {
+    harness: "claude",
+    adapter: "claude-a2a-patch-bridge",
+    analysisHandlerPath: "/opt/a2a-broker-worker/scripts/claude-a2a-patch-bridge.mjs",
+  };
+  assert.equal(workerAnalysisAdapterMismatch(metadata), undefined);
+  const probed = workerRecord({ metadata: { ...metadata, analysisReady: "false", analysisReadyReason: "handler_is_patch_bridge" } });
+  assert.equal(isWorkerSubstantiveAnalysisReady(probed), false);
+});
+
+test("a worker whose analysis command is a patch-only bridge does not claim canAnalyze (#2621 P6)", () => {
+  const script = (name: string) => fileURLToPath(new URL(`../scripts/${name}`, import.meta.url));
+  for (const name of ["claude-a2a-patch-bridge.mjs", "piri-a2a-patch-bridge.mjs"]) {
+    // OPENCLAW_BIN is the patch slot; the handler falls back to it for analysis.
+    const patchOnly = configFrom({ A2A_OPENCLAW_ANALYSIS_ENABLED: "1", OPENCLAW_BIN: script(name) });
+    assert.equal(patchOnly.worker.capabilities.canAnalyze, false, name);
+    assert.equal(patchOnly.worker.metadata?.analysisReady, "false");
+    assert.equal(patchOnly.worker.metadata?.analysisReadyReason, "handler_is_patch_bridge");
+    assert.equal(patchOnly.worker.metadata?.analysisHandlerPath, script(name));
+
+    const withAnalysisBridge = configFrom({
+      A2A_OPENCLAW_ANALYSIS_ENABLED: "1",
+      OPENCLAW_BIN: script(name),
+      A2A_OPENCLAW_ANALYSIS_BIN: script("claude-a2a-analysis-bridge.mjs"),
+    });
+    assert.equal(withAnalysisBridge.worker.capabilities.canAnalyze, true, name);
+    assert.equal(withAnalysisBridge.worker.metadata?.analysisReady, "true");
+  }
 });
 
 test("absent handler-path metadata never darkens legacy workers (#1895)", () => {

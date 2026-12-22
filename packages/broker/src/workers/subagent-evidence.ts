@@ -210,6 +210,19 @@ export function finalizeSubagentEvidence(
       { command, reported, entries: Array.isArray(entriesRaw) ? entriesRaw.length : null },
     );
   }
+  // #2621 P6: the bridge leaves a writeSet item that is not a path out of the
+  // report and records it. This lane has no git readback of its own, so what
+  // was left out cannot be compared with the plan: it fails the gate, as the
+  // "[object Object]" text in its place did before.
+  const recorded = runtimeRecord(output) && Array.isArray(output.contractViolations) ? output.contractViolations : [];
+  const unreadable = recorded.filter((entry) => typeof entry === "string" && entry.startsWith("subagentReport."));
+  if (unreadable.length > 0) {
+    return subagentEvidenceError(
+      "subagent_report_write_set_unreadable",
+      "subagentReport has write-set items that are not paths, so they cannot be checked against the broker-authorized write set",
+      { command, reported, contractViolations: unreadable.slice(0, 5) },
+    );
+  }
   const seenIds = new Set<string>();
   const seenRoles = new Set<string>();
   const entries: RuntimeSubagentReportEntry[] = [];

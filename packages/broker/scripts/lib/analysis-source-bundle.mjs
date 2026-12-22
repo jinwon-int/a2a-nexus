@@ -9,8 +9,8 @@
  * Both the danso and the piri bridge import this module (piri since #2621,
  * which removed its private copy); analysis-source-bundle.test.mjs pins the
  * observable behavior with fixture snapshots recorded from that former piri
- * copy. The hermes bridge imports the payload/repo/path helpers (safeText,
- * parseJsonObject, extractBalancedJson, extractPayload, parseRepoMap, toArray,
+ * copy. The hermes bridge imports the payload/repo/path helpers
+ * (parseJsonObject, extractBalancedJson, extractPayload, parseRepoMap, toArray,
  * collectRepos, collectPathValues, isSafeRelativePath, insideRoot, walkTree,
  * resolveRepoRoot, defaultAnalysisPaths) since #2621 P4a, but keeps its own
  * collectSourceBundle, readTextFile and prompt view. A change to this module
@@ -19,16 +19,13 @@
  */
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { trimmedText as safeText } from "./source-carriers.mjs";
 import { sliceUtf8AtBoundary } from "./utf8-byte-budget.mjs";
 
 export const DEFAULT_MAX_FILES = 16;
 export const DEFAULT_MAX_FILE_BYTES = 24 * 1024;
 export const DEFAULT_MAX_TOTAL_BYTES = 160 * 1024;
 export const DEFAULT_MAX_TREE_ENTRIES = 80;
-
-export function safeText(value, fallback = "") {
-	return typeof value === "string" && value.trim() ? value.trim() : fallback;
-}
 
 const warnedEnvNames = new Set();
 

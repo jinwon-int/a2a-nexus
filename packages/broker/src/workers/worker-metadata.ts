@@ -119,7 +119,7 @@ export interface AnalysisArtifactProbe {
   /** False when the probe did not run (worker does not declare canAnalyze). */
   probed: boolean;
   ready: boolean;
-  reason?: "handler_artifact_missing" | "handler_adapter_mismatch" | "harness_preflight_failed";
+  reason?: "handler_artifact_missing" | "handler_adapter_mismatch" | "handler_is_patch_bridge" | "harness_preflight_failed";
   adapterClass?: string;
   handlerPath?: string;
   /** #2401: harness pin preflight (bridge sha256 / skills tree) run against the resolved bridge. */
@@ -307,6 +307,9 @@ function analysisBridgeCommandForProbe(env: NodeJS.ProcessEnv): string {
   return candidates[0];
 }
 
+/** The bridges without an analysis mode: they answer such a task with `patch_bridge_wrong_intent` (#2621 P6). */
+const PROBE_PATCH_ONLY_BRIDGE_RE = /(?:^|[\\/])(?:claude|piri)-a2a-patch-bridge\.(?:mjs|cjs|js)$/i;
+
 /** #2370 mirror of the handler's analysisBridgeAdapterMismatch. */
 function probeBridgeAdapterMismatch(env: NodeJS.ProcessEnv, command: string): boolean {
   const declared = normalizeProbeAdapter(env.A2A_ANALYSIS_BRIDGE_ADAPTER ?? env.A2A_WORKER_BRIDGE_ADAPTER);
@@ -384,6 +387,11 @@ export function probeAnalysisArtifactReadiness(
     // #2370: the handler's preflight refuses this task; say so before dispatch
     // instead of advertising the declared harness as ready.
     return { probed: true, ready: false, reason: "handler_adapter_mismatch", adapterClass, handlerPath: command };
+  }
+  if (PROBE_PATCH_ONLY_BRIDGE_RE.test(command)) {
+    // #2621 P6: typically OPENCLAW_BIN, the last slot the handler tries. The
+    // worker can patch but has no analysis bridge, so it must not claim one.
+    return { probed: true, ready: false, reason: "handler_is_patch_bridge", adapterClass, handlerPath: command };
   }
   const looksLikeScript = /\.(?:mjs|cjs|js)$/i.test(command);
   const hasPathSeparator = command.includes("/") || command.includes("\\") || command.startsWith(".");

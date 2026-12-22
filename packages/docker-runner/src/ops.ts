@@ -2148,7 +2148,6 @@ function buildHermesProfileSummary(input: HermesProfileReadinessInput, failureCa
 
 /** Bridge mode key -> runner projection key (#2320). */
 const CLAUDE_BRIDGE_TURN_MODES = [
-  ["analysis", "analysis"],
   ["agentic-patch", "agenticPatch"],
   ["deterministic-single-shot", "deterministicSingleShot"],
   ["fanout-patch", "fanoutPatch"],
