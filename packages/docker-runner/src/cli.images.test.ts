@@ -1,6 +1,7 @@
 // #2554: `images` CLI wiring of imagesEnvFiles — every --env-file and A2A_DOCKER_RUNNER_ENV_FILE are
 // live env files; the first --env-file, else A2A_DOCKER_RUNNER_ENV_FILE, supplies the CLI settings.
 // No real engine runs: a fake `docker` / `podman` on PATH answers the inventory calls (dry-run only).
+// The CLI scans the fixture's own proc root, so a worker running on this host is not evidence (#2666).
 import { execFile } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
@@ -20,13 +21,14 @@ const DAY = 86_400_000;
 interface ImagesOutput {
   mode: string;
   engine: string;
-  evidence: { configured: Array<{ ref: string; source: string; file?: string }> };
+  evidence: { live: Array<{ ref: string; source: string }>; configured: Array<{ ref: string; source: string; file?: string }> };
   plan: { repositories: Array<{ keep: Array<{ tag: string; reason?: string }> }>; candidates: Array<{ tag: string }> };
 }
 
 interface Fixture {
   dir: string;
   envDir: string;
+  procRoot: string;
   bin: string;
   callLog: string;
   file: (name: string, body: string) => Promise<string>;
@@ -69,9 +71,11 @@ async function withFixture(body: (fixture: Fixture) => Promise<void>): Promise<v
   const dir = await mkdtemp(join(FIXTURE_ROOT, "a2a-images-cli-"));
   try {
     const envDir = join(dir, "env-dir"); // empty: env files are found only through the CLI wiring
+    const procRoot = join(dir, "proc"); // empty: no process runs a worker unless the test adds one
     const bin = join(dir, "bin");
     const callLog = join(dir, "engine-calls.log");
     await mkdir(envDir);
+    await mkdir(procRoot);
     await mkdir(bin);
     const script = fakeEngineScript(callLog);
     for (const engine of ["docker", "podman"]) {
@@ -83,17 +87,24 @@ async function withFixture(body: (fixture: Fixture) => Promise<void>): Promise<v
       await writeFile(path, content, { mode: 0o600 });
       return path;
     };
-    await body({ dir, envDir, bin, callLog, file });
+    await body({ dir, envDir, procRoot, bin, callLog, file });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 }
 
-/** Run `images` (dry-run) with the fake engine first on PATH and no inherited A2A_* settings. */
-async function runImages(fixture: Fixture, args: string[], envVarFile?: string): Promise<{ report: ImagesOutput; calls: string[][] }> {
+/** Env for the CLI: the fake engine first on PATH, the fixture's proc root, no inherited A2A_* settings. */
+function cliEnv(fixture: Fixture): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("A2A_")) env[key] = value;
   env.PATH = `${fixture.bin}${delimiter}${process.env.PATH ?? ""}`;
+  env.A2A_DOCKER_RUNNER_PROC_ROOT = fixture.procRoot;
+  return env;
+}
+
+/** Run `images` (dry-run) in the fixture. */
+async function runImages(fixture: Fixture, args: string[], envVarFile?: string): Promise<{ report: ImagesOutput; calls: string[][] }> {
+  const env = cliEnv(fixture);
   if (envVarFile !== undefined) env.A2A_DOCKER_RUNNER_ENV_FILE = envVarFile;
   const { stdout } = await execFileAsync(process.execPath, [CLI, "images", "--env-dir", fixture.envDir, ...args], { env, timeout: 60_000 });
   const log = await readFile(fixture.callLog, "utf8").catch(() => "");
@@ -161,9 +172,7 @@ test("#2554 images: the first --env-file supplies settings; A2A_DOCKER_RUNNER_EN
 
 /** Run `images` and keep the exit code and stderr (execFile rejects on a non-zero exit). */
 async function runImagesRaw(fixture: Fixture, args: string[]): Promise<{ code: number; stdout: string; stderr: string; calls: string[][] }> {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("A2A_")) env[key] = value;
-  env.PATH = `${fixture.bin}${delimiter}${process.env.PATH ?? ""}`;
+  const env = cliEnv(fixture);
   const result = await execFileAsync(process.execPath, [CLI, "images", "--env-dir", fixture.envDir, ...args], { env, timeout: 60_000 }).then(
     ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
     (error: { code?: number; stdout?: string; stderr?: string }) => ({ code: Number(error.code ?? -1), stdout: error.stdout ?? "", stderr: error.stderr ?? "" }),
@@ -204,5 +213,33 @@ test("#2655 images rollout mode: #2547-only flags and --min-free with --apply ar
     assert.equal(applyCheck.code, 1);
     assert.match(applyCheck.stderr, /--min-free is the rollout prep disk check/);
     assert.deepEqual(applyCheck.calls, [], "argument errors stop before any engine call");
+  });
+});
+
+test("#2666 images: running workers come from the given proc root, not from this host", async () => {
+  await withFixture(async (fixture) => {
+    await mkdir(join(fixture.procRoot, "100"));
+    await writeFile(join(fixture.procRoot, "100", "environ"), `A2A_DOCKER_RUNNER_IMAGE=${R}:old`);
+    const onlyWorker = [{ ref: `${R}:old`, source: "pid 100 A2A_DOCKER_RUNNER_IMAGE" }];
+
+    const { report } = await runImages(fixture, []);
+    assert.deepEqual(report.evidence.live, onlyWorker);
+    assert.equal(reasonOf(report, `${R}:old`), "in-use");
+
+    // Rollout mode: without that worker the "old" tag would be a candidate (see the #2655 test above).
+    const rollout = await runImages(fixture, ["--current", `${R}:one`, "--previous", `${R}:two`]);
+    assert.deepEqual(rollout.report.evidence.live, onlyWorker);
+    assert.deepEqual(rollout.report.plan.candidates.map((entry) => entry.tag), [`${R}:three`]);
+  });
+});
+
+test("#2666 images: --apply refuses a test proc root in both modes, nothing runs", async () => {
+  await withFixture(async (fixture) => {
+    for (const args of [["--apply"], ["--current", `${R}:one`, "--previous", `${R}:two`, "--apply"]]) {
+      const refused = await runImagesRaw(fixture, args);
+      assert.equal(refused.code, 1, refused.stderr);
+      assert.match(refused.stderr, /A2A_DOCKER_RUNNER_PROC_ROOT is a test setting and is refused with --apply/);
+      assert.deepEqual(refused.calls, [], "refused before any engine call");
+    }
   });
 });

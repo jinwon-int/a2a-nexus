@@ -156,6 +156,7 @@ async function main(): Promise<void> {
     if (engineFlag !== "docker" && engineFlag !== "podman") throw new Error(`invalid --engine: ${engineFlag}`);
     const isRoot = typeof process.getuid === "function" ? process.getuid() === 0 : undefined;
     const rollout = rolloutImagesArgs(args);
+    const procRoot = testProcRoot(args.apply);
     if (rollout) {
       // #2655 rollout mode: keep --current + --previous, --min-free prep disk check, egress-proxy census line.
       const report = await rolloutRunnerImages({
@@ -167,6 +168,7 @@ async function main(): Promise<void> {
         extraLiveFiles: explicitEnvFiles,
         egressProxyName: env.A2A_DOCKER_RUNNER_EGRESS_PROXY_NAME?.trim() || undefined,
         isRoot,
+        procRoot,
       });
       console.log(JSON.stringify(report, null, 2));
       for (const line of diskCheckFailureLines(report)) console.error(line);
@@ -202,6 +204,7 @@ async function main(): Promise<void> {
       // An env file the operator named is live evidence wherever it lives (the stale CLI default is not).
       extraLiveFiles: explicitEnvFiles,
       isRoot,
+      procRoot,
     });
     console.log(JSON.stringify(report, null, 2));
     if (report.mode === "apply" && !report.plan.applyAllowed) process.exitCode = 2;
@@ -229,6 +232,17 @@ function processFlag(name: string, fallback?: string): string | undefined {
 /** Service env file the CLI reads: `--env-file` > `A2A_DOCKER_RUNNER_ENV_FILE` > default. */
 function resolveCliEnvFile(): string {
   return processFlag("--env-file") ?? process.env.A2A_DOCKER_RUNNER_ENV_FILE ?? DEFAULT_SERVICE_ENV_FILE;
+}
+
+/**
+ * #2666: tests run `images` on hosts where a real worker is running, so they name a proc root of their
+ * own and the host's workers are not evidence. Process env only, not the env file. Refused with --apply:
+ * the host's /proc is what protects the images in use.
+ */
+function testProcRoot(apply: boolean): string | undefined {
+  const procRoot = process.env.A2A_DOCKER_RUNNER_PROC_ROOT?.trim() || undefined;
+  if (procRoot && apply) throw new Error("images: A2A_DOCKER_RUNNER_PROC_ROOT is a test setting and is refused with --apply");
+  return procRoot;
 }
 
 function loadCliEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
