@@ -445,3 +445,34 @@ test("#2518 Codex bridge keeps the shared core's invalid-JSON classification and
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("#2621 P6 Codex bridge follows the shared core's status rule: an unknown or missing status fails, block means blocked", () => {
+  const answer = (status) => JSON.stringify({ ...CODEX_ANALYSIS, status });
+  for (const [text, expected, stage] of [
+    [answer("block"), "blocked"],
+    [answer("completed"), undefined, "normalize"],
+    [answer(undefined), undefined, "normalize"],
+    // Prose around an incomplete answer: the prose recovery must not say `done`.
+    [`The evidence is missing, so this lane cannot conclude.\n{"status":"blocked","summary":"evidence missing"}`, undefined, "extract"],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), "codex-a2a-bridge-status-"));
+    try {
+      const fakeCodex = writeUsageFakeCodex(dir, [
+        { type: "item.completed", item: { type: "agent_message", text } },
+        CODEX_USAGE_TURN,
+      ]);
+      const result = runCodexBridge(dir, fakeCodex);
+      if (expected) {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(JSON.parse(JSON.parse(result.stdout).payloads[0].text).status, expected);
+        continue;
+      }
+      assert.notEqual(result.status, 0);
+      assert.equal(result.stdout, "");
+      const [record] = bridgeErrorRecords(result.stderr);
+      assert.deepEqual([record.code, record.stage, record.failureShape], ["analysis_bridge_invalid_json", stage, "schema_invalid"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

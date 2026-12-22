@@ -919,7 +919,7 @@ change (the only tightening: a `succeeded` lane whose own marker says
   output carries `contractViolations`, for example
   `["findings[1]: object", "evidenceRefs[3]: number"]`. The index is the
   position in the list the model returned. A list that is not an array at all
-  fails the Claude analysis and patch bridges' schema check
+  fails the Claude analysis bridge's schema check
   (`invalid Claude analysis JSON schema`, the lane fails); the Hermes, danso
   and piri bridges keep it as one item and record `risks: string`. A lane
   from a worker still on an older bridge build carries `"[object Object]"`
@@ -927,6 +927,31 @@ change (the only tightening: a `succeeded` lane whose own marker says
   is not changed and the finalizer gate does not read `contractViolations`
   yet: read the violations, check whether the lane message asked for objects,
   and decide whether the lane counts.
+- **Lane status (#2621).** An analysis answer says `"status": "done"` or
+  `"blocked"`; `block` and `source_blocked` are read as `blocked`, in any
+  letter case. With any other value (`failed`, `complete`, ...) or none, every
+  analysis bridge ends the lane as a schema violation
+  (`status must be done|blocked, got <value>`). If such a value still reaches
+  the task handler (the OpenClaw CLI hands over the model's answer unchecked),
+  the lane is `blocked` and `contractViolations` carries `status: <value>`. It
+  is never read as `done`.
+- **Patch result lists (#2621).** `tests` and `risks` of a patch result follow
+  the list rule above. `filesChanged` and a helper's `writeSet` are path lists:
+  an item that is not a string is left out, never turned into text, and
+  recorded, for example `filesChanged[0]: object` or
+  `subagentReport.entries[0].writeSet[1]: object`. Such an item can name a file
+  outside the lane's scope, so a lane whose scope is checked fails: a
+  `hybrid-subagent` lane with `hybrid_declared_scope_violation` (reason
+  `unreadable_path_entries`), an authorized fanout lane with
+  `subagent_report_write_set_unreadable`.
+- **Analysis needs an analysis bridge (#2621).** The Claude patch bridge no
+  longer answers analysis tasks. An analysis call of the task handler, or a
+  message without patch intent, fails with `patch_bridge_wrong_intent`. The
+  piri patch bridge checks only the message. A worker whose
+  analysis command resolves to a patch bridge (`OPENCLAW_BIN` is the last slot
+  the handler tries) reports `analysisReadyReason: handler_is_patch_bridge` and
+  does not advertise `canAnalyze`; set `A2A_OPENCLAW_ANALYSIS_BIN` or another
+  `*_ANALYSIS_BIN`.
 - **Diversity.** The gate's `diversity` block measures pairwise line Jaccard
   over `findings ∪ risks ∪ recommendations` (whitespace-normalized sets) of the
   lanes that counted toward quorum: `n`, `n_distinct`, `mean_line_jaccard`,

@@ -55,9 +55,14 @@ import {
 	payloadFromStructuredEnv,
 	promptViewTelemetry,
 	positiveIntegerEnv,
-	safeText,
 } from "./lib/analysis-source-bundle.mjs";
-import { normalizeAnalysisLists, sourceCarrierStatsFromEnv } from "./lib/source-carriers.mjs";
+import {
+	normalizeAnalysisLists,
+	normalizeAnalysisStatus,
+	rejectedValueLabel,
+	sourceCarrierStatsFromEnv,
+	trimmedText as safeText,
+} from "./lib/source-carriers.mjs";
 import { redactSecrets } from "./lib/secret-redaction.mjs";
 import { truncateUtf16Safe, truncateUtf8ToBytesSafe } from "./lib/utf8-byte-budget.mjs";
 
@@ -272,9 +277,20 @@ function extractBalancedJsonObjects(text) {
 	return candidates;
 }
 
+const ANSWER_KEYS = ["status", "summary", "findings", "risks", "recommendations", "evidenceRefs"];
+
+// An object with a usable status, or with two answer keys (#2621 P6): a last
+// answer whose status is missing or unknown must fail the lane, not give way
+// to an earlier object that says `done`.
 function isContractShaped(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value)
-		&& ["done", "blocked"].includes(safeText(value.status, "").toLowerCase());
+		&& (normalizeAnalysisStatus(value.status) !== undefined || ANSWER_KEYS.filter((key) => Object.hasOwn(value, key)).length > 1);
+}
+
+function answerStatus(answer) {
+	const status = normalizeAnalysisStatus(answer.status);
+	if (!status) throw new Error(`danso response status must be done|blocked, got ${rejectedValueLabel(answer.status)}`);
+	return status;
 }
 
 /**
@@ -285,20 +301,17 @@ function isContractShaped(value) {
 function extractContractJson(stdout) {
 	const trimmed = safeText(stdout, "");
 	if (!trimmed) throw new Error("danso produced an empty final answer");
-	try {
-		const whole = JSON.parse(trimmed);
-		if (isContractShaped(whole)) return whole;
-	} catch {
-		// fall through to candidate scanning
-	}
 	const candidates = extractBalancedJsonObjects(trimmed);
-	for (let i = candidates.length - 1; i >= 0; i -= 1) {
+	for (const text of [trimmed, ...candidates.reverse()]) {
+		let parsed;
 		try {
-			const parsed = JSON.parse(candidates[i]);
-			if (isContractShaped(parsed)) return parsed;
+			parsed = JSON.parse(text);
 		} catch {
-			// try the previous candidate
+			continue; // try the previous candidate
 		}
+		if (!isContractShaped(parsed)) continue;
+		answerStatus(parsed); // fails here, not on an earlier candidate
+		return parsed;
 	}
 	throw new Error(`danso final answer contained no contract-shaped JSON object (${candidates.length} JSON candidates)`);
 }
@@ -307,8 +320,7 @@ function normalizeResponse(parsed) {
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 		throw new Error("danso response JSON must be an object");
 	}
-	const statusRaw = safeText(parsed.status, "").toLowerCase();
-	if (!["done", "blocked"].includes(statusRaw)) throw new Error(`danso response status must be done|blocked, got ${statusRaw || "<missing>"}`);
+	const status = answerStatus(parsed);
 	const verdictRaw = safeText(parsed.verdict, "").toLowerCase();
 	const verdict = ["pass", "passed", "approve", "approved"].includes(verdictRaw)
 		? "pass"
@@ -316,8 +328,8 @@ function normalizeResponse(parsed) {
 			? "fail"
 			: "";
 	return {
-		status: statusRaw,
-		summary: safeText(parsed.summary, statusRaw === "blocked" ? "analysis blocked" : "analysis complete"),
+		status,
+		summary: safeText(parsed.summary, status === "blocked" ? "analysis blocked" : "analysis complete"),
 		...normalizeAnalysisLists(parsed),
 		// #2351: the structured review-lineage block is validated by the worker
 		// producer; pass it through untouched so a fail verdict can be reported.

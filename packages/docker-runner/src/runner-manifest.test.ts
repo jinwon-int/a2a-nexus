@@ -350,6 +350,36 @@ test("extractStructuredSubagentReport recovers the report from a noisy container
   assert.equal(extracted2?.entries[0]?.id, "a2a-explorer-1");
 });
 
+test("extractStructuredSubagentReport hands over the bridge's writeSet records and nothing else (#2621 P6)", () => {
+  const extract = (contractViolations: unknown) => extractStructuredSubagentReport(
+    JSON.stringify({
+      payloads: [{ text: JSON.stringify({
+        prUrl: "https://github.com/jinwon-int/a2a-nexus/pull/9994",
+        contractViolations,
+        subagentReport: { count: 1, entries: [{ role: "implementer", id: "impl-1", writeSet: ["src/a.ts"], status: "complete", output: "edited" }] },
+      }) }],
+    }),
+    { maxCount: 2, maxOutputBytes: 1024, allowedRoles: ["implementer"] },
+  );
+  const kept = ["subagentReport.entries[0].writeSet[1]: object", "subagentReport.entries[0].writeSet: string", "subagentReport.entries[0].writeSet[2]: object-text"];
+  const report = extract([
+    ...kept,
+    "tests[0]: object", // a list this result does not carry
+    "subagentReport.entries[0].writeSet[3]: /srv/private/path",
+    "subagentReport.entries[0].writeSet[4]: object\nsrc/leak.ts",
+    " subagentReport.entries[0].writeSet[5]: object",
+    { entry: "subagentReport.entries[0].writeSet[6]: object" },
+  ]);
+  assert.deepEqual(report?.contractViolations, kept);
+  assert.deepEqual(report?.entries[0]?.writeSet, ["src/a.ts"]);
+
+  // Nothing recorded, or not a list: the report keeps its former shape.
+  for (const value of [undefined, [], ["tests[0]: object"], "subagentReport.entries[0].writeSet[1]: object"]) {
+    assert.equal("contractViolations" in extract(value)!, false);
+  }
+  assert.equal(extract(Array.from({ length: 150 }, (_, index) => `subagentReport.entries[0].writeSet[${index}]: null`))?.contractViolations?.length, 100);
+});
+
 test("extractStructuredSubagentReport accepts the bare piri final-answer JSON shape (piri fanout WS5)", () => {
   const report = {
     count: 2,

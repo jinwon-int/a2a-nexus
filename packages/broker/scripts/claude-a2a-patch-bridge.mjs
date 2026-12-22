@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Intent-aware Claude Code A2A bridge for NON-Docker (Termux/Android proot) workers.
+// Claude Code A2A GitHub PATCH bridge, for NON-Docker (Termux/Android proot)
+// workers and, baked into the runner image, for the claude-code runner profile.
 //
 // Same CLI contract as the OpenClaw bridge the handler spawns:
 //   <bin> agent --local --agent main --session-id <id> --message <PROMPT> \
@@ -7,18 +8,16 @@
 // Same stdout envelope as claude-a2a-analysis-bridge.mjs:
 //   {"payloads":[{"text": JSON.stringify(result)}]}
 //
-// The SAME bin env var (A2A_OPENCLAW_ANALYSIS_BIN / OPENCLAW_BIN) is used for BOTH
-// analysis-intent and patch-intent tasks, so this bridge is intent-aware:
-//   - PATCH mode  : runs `claude` with write tools inside an isolated mktemp workspace,
-//                   expects GitHub evidence (prUrl / doneCommentUrl / blockCommentUrl).
-//   - ANALYSIS mode: behaves IDENTICALLY to claude-a2a-analysis-bridge.mjs (read-only).
+// Patch only (#2621 P6): it runs `claude` with write tools inside an isolated
+// mktemp workspace and expects GitHub evidence (prUrl / doneCommentUrl /
+// blockCommentUrl). An analysis call of the handler and a message without
+// patch intent fail with patch_bridge_wrong_intent. Analysis tasks need
+// A2A_OPENCLAW_ANALYSIS_BIN (or another *_ANALYSIS_BIN): the handler falls back
+// to OPENCLAW_BIN for them, and a worker with only this file there has no
+// analysis bridge.
 //
-// The helpers both Claude bridges carried verbatim are shared from
-// lib/claude-bridge-core.mjs (#2621 P5). The rest of the analysis-mode logic below
-// is a copy of claude-a2a-analysis-bridge.mjs (its helpers are not exported), so
-// analysis output schema and recovery behavior are preserved with no regression.
+// The helpers shared with the analysis bridge are in lib/claude-bridge-core.mjs.
 
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -34,10 +33,9 @@ import {
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { buildClaudeFinalizerToolArgs } from "./finalizer-tool-policy.mjs";
-import { normalizeAnalysisLists } from "./lib/source-carriers.mjs";
+import { normalizePatchLists, pathListItems } from "./lib/source-carriers.mjs";
 import { buildClaudeRuntimeArgs } from "./lib/claude-runtime-flags.mjs";
-import { buildClaudeIsolationArgs, buildClaudeIsolationArgsForUntrustedCwd } from "./lib/claude-session-isolation.mjs";
+import { buildClaudeIsolationArgsForUntrustedCwd } from "./lib/claude-session-isolation.mjs";
 import {
   attachClaudeModelTelemetry,
   claudeInvocationModelTelemetry,
@@ -45,17 +43,15 @@ import {
 import { truncateUtf16Safe, truncateUtf8ToBytesSafe } from "./lib/utf8-byte-budget.mjs";
 import {
   childOutputExcerpt,
+  die,
   extractBalancedJsonObjects,
-  findAnalysisJson,
   firstSentence,
-  hasExplicitAnalysisJsonShape,
-  killProcessGroup,
   parseArgs,
   parseJsonCandidate,
   positiveInteger,
-  proseAnalysisFromClaudeText,
-  safeText,
   sanitizeSessionSegment,
+  spawnWithProcessGroupKill,
+  stringText as safeText,
 } from "./lib/claude-bridge-core.mjs";
 import { redactSecrets } from "./lib/secret-redaction.mjs";
 import { issueLinkLine, parsePatchPrMetadata } from "./lib/patch-pr-metadata.mjs";
@@ -64,82 +60,6 @@ import {
   EXECUTION_TELEMETRY_STDERR_PREFIX,
   sumExecutionTelemetry,
 } from "./lib/analysis-execution-telemetry.mjs";
-
-// ---------------------------------------------------------------------------
-// Process-tree timeout / session-isolation hardening (issue #1129)
-// ---------------------------------------------------------------------------
-
-// Spawn a child with its own process group (detached) and a hard timeout.
-// When the timeout fires, the ENTIRE process group is killed.
-function spawnWithProcessGroupKill(bin, args, opts) {
-  const timeoutMs = opts.timeout;
-  const { input, ...spawnOpts } = opts;
-  const hasInput = typeof input === "string";
-  // stdin is closed ("ignore") unless the caller supplies `input`: leaving it
-  // open as a never-written pipe makes Claude Code CLI stall ~3 s waiting for
-  // piped input and emit a "no stdin data received" warning on stderr that then
-  // masks the real failure output in error excerpts (#1337 ENV1 residual).
-  // With `input` (#2314: prompts too large for one argv string) the pipe is
-  // written in full and closed immediately, so the CLI never waits on it.
-  const child = spawn(bin, args, {
-    ...spawnOpts,
-    detached: true,
-    timeout: undefined,
-    stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"],
-  });
-  if (hasInput && child.stdin) {
-    // A child that exits before draining stdin raises EPIPE on the pipe; the
-    // exit status/stderr already carry the real failure, so do not crash.
-    child.stdin.on("error", () => {});
-    child.stdin.end(input, "utf8");
-  }
-
-  let stdout = "";
-  let stderr = "";
-  let killedByTimeout = false;
-  let timer = null;
-
-  return new Promise((resolve) => {
-    if (child.stdout) {
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", (chunk) => {
-        if (stdout.length < (opts.maxBuffer ?? 8 * 1024 * 1024)) stdout += chunk;
-      });
-    }
-    if (child.stderr) {
-      child.stderr.setEncoding("utf8");
-      child.stderr.on("data", (chunk) => {
-        if (stderr.length < (opts.maxBuffer ?? 8 * 1024 * 1024)) stderr += chunk;
-      });
-    }
-
-    function finish(status, signal, error) {
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (child.pid && !killedByTimeout) {
-        killProcessGroup(child.pid, "SIGKILL");
-      }
-      resolve({ status: status ?? null, signal, stdout, stderr, error: error ?? null });
-    }
-
-    child.on("error", (err) => finish(null, null, err));
-    child.on("close", (code, sig) => {
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (killedByTimeout) return;
-      resolve({ status: code, signal: sig ?? null, stdout, stderr, error: null });
-    });
-
-    if (timeoutMs && timeoutMs > 0) {
-      timer = setTimeout(() => {
-        killedByTimeout = true;
-        if (child.pid) {
-          killProcessGroup(child.pid, "SIGTERM");
-          setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2000);
-        }
-        finish(null, "SIGKILL", new Error(`spawn timed out after ${timeoutMs} ms`));
-      }, timeoutMs);
-    }
-  });
-}
 
 const SAFE_CHILD_ENV_KEYS = new Set([
   "HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TEMP", "TMP",
@@ -187,11 +107,6 @@ function buildClaudeChildEnv(env = process.env) {
   // host value (e.g. "write" for a deliberate owner lane) still wins.
   child.CCC_DISTILL_RESUME_POLICY = env.CCC_DISTILL_RESUME_POLICY || "skip:a2a-lane";
   return child;
-}
-
-function die(message) {
-  process.stderr.write(`${redactSecrets(safeText(message, "Claude Code patch bridge failed"))}\n`);
-  process.exit(1);
 }
 
 // Explicit Claude model passthrough (#1508). Only Claude-shaped identifiers
@@ -260,7 +175,6 @@ function readBridgeMessage(flags) {
 }
 
 const CLAUDE_TURN_BUDGET_DEFAULTS = Object.freeze({
-  analysis: 80,
   "agentic-patch": 80,
   "deterministic-single-shot": 6,
   "fanout-patch": 40,
@@ -288,7 +202,6 @@ function explicitPositiveInteger(env, keys) {
  * Canonical Claude turn-budget resolution.
  *
  * Resolution is deliberately mode-specific:
- * - analysis: A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS, then the legacy shared key;
  * - agentic patch: A2A_CLAUDE_CODE_MAX_TURNS;
  * - deterministic helper: A2A_CLAUDE_CODE_DETERMINISTIC_MAX_TURNS, then the
  *   backward-compatible A2A_CLAUDE_CODE_PATCH_MAX_TURNS alias;
@@ -302,13 +215,11 @@ export function resolveClaudeTurnBudget(mode, env = process.env) {
     throw new Error(`unsupported Claude turn-budget mode: ${safeText(mode, "<missing>")}`);
   }
 
-  const keys = mode === "analysis"
-    ? ["A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS", "A2A_CLAUDE_CODE_MAX_TURNS"]
-    : mode === "agentic-patch"
-      ? ["A2A_CLAUDE_CODE_MAX_TURNS"]
-      : mode === "deterministic-single-shot"
-        ? ["A2A_CLAUDE_CODE_DETERMINISTIC_MAX_TURNS", "A2A_CLAUDE_CODE_PATCH_MAX_TURNS"]
-        : ["A2A_CLAUDE_CODE_FANOUT_MAX_TURNS"];
+  const keys = mode === "agentic-patch"
+    ? ["A2A_CLAUDE_CODE_MAX_TURNS"]
+    : mode === "deterministic-single-shot"
+      ? ["A2A_CLAUDE_CODE_DETERMINISTIC_MAX_TURNS", "A2A_CLAUDE_CODE_PATCH_MAX_TURNS"]
+      : ["A2A_CLAUDE_CODE_FANOUT_MAX_TURNS"];
   const explicit = explicitPositiveInteger(env, keys);
   const canonicalDefault = CLAUDE_TURN_BUDGET_DEFAULTS[mode];
   const requested = explicit?.value ?? canonicalDefault;
@@ -420,7 +331,7 @@ function safeArtifactBoundaryFile(name) {
 }
 
 // #2518: usage telemetry for patch lanes. Every Claude CLI invocation of this
-// bridge run (agentic patch, analysis, single-shot + corrective retry) adds
+// bridge run (agentic patch, single-shot + corrective retry) adds
 // its --output-format json envelope's usage/cost; the lane total is written
 // next to the turn-budget diagnostic as artifacts/execution-telemetry.json
 // (read by the docker runner into the artifact manifest) and as one
@@ -520,185 +431,6 @@ function emitMaxTurnFailure(diagnostic, checkpoint) {
   return finalDiagnostic;
 }
 
-function normalizeStringArray(value) {
-  if (!Array.isArray(value)) return [];
-  return value.map((entry) => safeText(entry).trim()).filter(Boolean);
-}
-
-// ---------------------------------------------------------------------------
-// Shared JSON-extraction helpers (copied verbatim from claude-a2a-analysis-bridge.mjs;
-// the source helpers are not exported, and that bridge must remain unmodified).
-// ---------------------------------------------------------------------------
-
-// ===========================================================================
-// ANALYSIS MODE (identical behavior to claude-a2a-analysis-bridge.mjs)
-// ===========================================================================
-
-function extractAnalysisJsonFromClaudeOutput(stdout) {
-  const outer = parseJsonCandidate(stdout);
-  const found = findAnalysisJson(outer);
-  if (found) return found;
-
-  // Last resort before prose recovery: scan stdout for the last explicit analysis-shaped JSON.
-  const candidates = extractBalancedJsonObjects(safeText(stdout));
-  for (let i = candidates.length - 1; i >= 0; i -= 1) {
-    try {
-      const parsed = JSON.parse(candidates[i]);
-      const candidate = findAnalysisJson(parsed);
-      if (candidate) return candidate;
-    } catch {
-      // keep scanning
-    }
-  }
-
-  const proseRecovered = proseAnalysisFromClaudeText(outer);
-  if (proseRecovered) return proseRecovered;
-
-  throw new Error("Claude output did not contain valid analysis JSON");
-}
-
-function normalizeAnalysisResponse(parsed) {
-  if (!hasExplicitAnalysisJsonShape(parsed)) {
-    throw new Error("invalid Claude analysis JSON schema");
-  }
-  const statusRaw = safeText(parsed.status, "done").toLowerCase();
-  const status = ["blocked", "block", "source_blocked"].includes(statusRaw) ? "blocked" : "done";
-  return {
-    status,
-    summary: safeText(parsed.summary, status === "blocked" ? "analysis blocked" : "analysis complete"),
-    ...normalizeAnalysisLists(parsed),
-    recoverySource: safeText(parsed.recoverySource, "direct_stdout"),
-    ...(safeText(parsed.doneCommentUrl, "") ? { doneCommentUrl: safeText(parsed.doneCommentUrl) } : {}),
-    ...(safeText(parsed.blockCommentUrl, "") ? { blockCommentUrl: safeText(parsed.blockCommentUrl) } : {}),
-    ...(safeText(parsed.startCommentUrl, "") ? { startCommentUrl: safeText(parsed.startCommentUrl) } : {}),
-    ...(parsed.sourceProjection && typeof parsed.sourceProjection === "object" && !Array.isArray(parsed.sourceProjection) ? { sourceProjection: parsed.sourceProjection } : {}),
-  };
-}
-
-function buildAnalysisPrompt({ message, flags }) {
-  return [
-    "You are a Claude Code CLI-backed A2A analysis bridge.",
-    "Complete only the read-only analysis requested by the broker-packaged task.",
-    "Do not modify files, run deploys, restart services, mutate databases, acknowledge terminal rows, move credentials, or perform live side effects.",
-    "Use only evidence in the task prompt unless the caller explicitly provided read-only evidence inside the payload.",
-    "If the evidence is insufficient, return status=blocked and name the missing evidence.",
-    "Return JSON only, no markdown, with exactly this shape:",
-    '{"status":"done|blocked","summary":"...","findings":["..."],"risks":["..."],"recommendations":["..."],"evidenceRefs":["..."],"doneCommentUrl":"optional","blockCommentUrl":"optional","startCommentUrl":"optional"}',
-    "All human-readable text should be Korean unless quoting code/test output.",
-    `Session id: ${safeText(flags["session-id"], "")}`,
-    `Requested model: ${safeText(flags.model, "")}`,
-    `Requested thinking: ${safeText(flags.thinking, "")}`,
-    "Original worker message:",
-    message,
-  ].join("\n\n");
-}
-
-async function runClaudeAnalysis(prompt, flags, env = process.env) {
-  const claudeBin = safeText(env.A2A_CLAUDE_CODE_BIN, safeText(env.CLAUDE_BIN, "claude"));
-  const timeoutSec = positiveInteger(flags.timeout, positiveInteger(env.A2A_CLAUDE_CODE_TIMEOUT_SEC, 600));
-  const turnBudget = resolveClaudeTurnBudget("analysis", env);
-  const maxBuffer = positiveInteger(env.A2A_CLAUDE_CODE_MAX_OUTPUT_BYTES, 8 * 1024 * 1024);
-  const sessionId = safeText(flags["session-id"], "default");
-
-  // Session-scoped isolation (#1129): each task session gets its own temp dir.
-  const sessionWorkspace = mkdtempSync(join(tmpdir(), `a2a-analysis-${sanitizeSessionSegment(sessionId)}-`));
-
-  const claudeRuntimeArgs = buildClaudeRuntimeArgs(flags, env);
-
-  try {
-    const promptTransport = claudePromptTransport(prompt);
-    const args = [
-      ...promptTransport.promptArgs,
-      ...claudeRuntimeArgs,
-      // #2425: same host-context isolation as the analysis bridge (#2422). The
-      // cwd is a bridge-owned temp dir, so the `project` source is safe here.
-      ...buildClaudeIsolationArgs(env),
-      "--output-format", "json",
-      "--max-turns", String(turnBudget.effectiveMaxTurns),
-      ...buildClaudeFinalizerToolArgs(),
-    ];
-    const child = await spawnWithProcessGroupKill(claudeBin, args, {
-      env: buildClaudeChildEnv(env),
-      cwd: sessionWorkspace,
-      encoding: "utf8",
-      maxBuffer,
-      timeout: timeoutSec * 1000,
-      input: promptTransport.input,
-    });
-    recordClaudeInvocationTelemetry(child);
-    const diagnostic = buildTurnBudgetDiagnostic(turnBudget, {
-      outcome: "success",
-      stdout: child.stdout,
-      invocationCount: 1,
-    });
-    if (child.error) {
-      throw new ClaudeInvocationError(`Claude Code spawn failed: ${child.error.message}`, {
-        turnBudget: asFailureTurnBudgetDiagnostic(diagnostic, "claude_error"),
-      });
-    }
-    if (isClaudeMaxTurnResult(child)) {
-      throw new ClaudeInvocationError("Claude Code exhausted its max-turn budget", {
-        maxTurnsExhausted: true,
-        turnBudget: asFailureTurnBudgetDiagnostic(diagnostic, "max_turns"),
-      });
-    }
-    if (child.status !== 0) {
-      const signal = child.signal ? ` signal=${child.signal}` : "";
-      throw new ClaudeInvocationError(
-        `Claude Code exited with ${child.status}${signal}: ${childOutputExcerpt(child)}`,
-        {
-          turnBudget: asFailureTurnBudgetDiagnostic(diagnostic, "claude_error"),
-        },
-      );
-    }
-    return {
-      stdout: child.stdout,
-      invocation: claudeInvocationModelTelemetry(args),
-      turnBudget: diagnostic,
-    };
-  } finally {
-    rmSync(sessionWorkspace, { recursive: true, force: true });
-  }
-}
-
-async function runAnalysisMode(message, flags) {
-  const prompt = buildAnalysisPrompt({ message, flags });
-  let claudeRun;
-  try {
-    claudeRun = await runClaudeAnalysis(prompt, flags, process.env);
-  } catch (error) {
-    if (error.maxTurnsExhausted) {
-      emitMaxTurnFailure(error.turnBudget, { ok: false, status: "not_applicable" });
-    } else {
-      emitTurnBudgetDiagnostic(error.turnBudget);
-    }
-    die(error.message);
-  }
-
-  let response;
-  try {
-    response = attachClaudeModelTelemetry(
-      {
-        ...normalizeAnalysisResponse(extractAnalysisJsonFromClaudeOutput(claudeRun.stdout)),
-        turnBudget: claudeRun.turnBudget,
-        executionTelemetry: laneExecutionTelemetry(),
-      },
-      {
-        bridgeContractVersion: PATCH_BRIDGE_CONTRACT_VERSION,
-        flags,
-        env: process.env,
-        invocation: claudeRun.invocation,
-      },
-    );
-  } catch (error) {
-    emitTurnBudgetDiagnostic(asFailureTurnBudgetDiagnostic(claudeRun.turnBudget, "bridge_error"));
-    die(error.message);
-  }
-
-  emitTurnBudgetDiagnostic(claudeRun.turnBudget);
-  process.stdout.write(JSON.stringify({ payloads: [{ text: JSON.stringify(response) }] }));
-}
-
 // ===========================================================================
 // PATCH MODE (write-capable, isolated workspace, GitHub evidence required)
 // ===========================================================================
@@ -719,6 +451,13 @@ function isBootstrapLeakPath(path) {
   const p = safeText(path).trim();
   if (!p) return false;
   return BOOTSTRAP_LEAK_PATTERNS.some((re) => re.test(p));
+}
+
+// Every string inside a parsed JSON value, object keys included, however nested.
+function stringLeaves(value) {
+  if (typeof value === "string") return [value];
+  if (!value || typeof value !== "object") return [];
+  return Object.entries(value).flatMap(([key, item]) => [key, ...stringLeaves(item)]);
 }
 
 // Intent detection from the handler-provided message text.
@@ -932,7 +671,8 @@ function findGithubEvidenceObject(value, depth = 0) {
   return null;
 }
 
-function normalizeFanoutSubagentReport(value, options) {
+// `violations` collects the writeSet items that are not paths (#2621 P6).
+function normalizeFanoutSubagentReport(value, options, violations) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("fanout patch response missing subagentReport object");
   }
@@ -965,7 +705,7 @@ function normalizeFanoutSubagentReport(value, options) {
     return {
       role,
       id,
-      writeSet: normalizeStringArray(entry.writeSet),
+      writeSet: pathListItems(entry.writeSet, `subagentReport.entries[${index}].writeSet`, violations),
       status: safeText(entry.status, "complete"),
       output,
     };
@@ -1064,11 +804,12 @@ function normalizePatchResponse(obj, options = {}) {
   const doneCommentUrl = safeText(obj.doneCommentUrl || obj.commentUrl, "");
   const blockCommentUrl = safeText(obj.blockCommentUrl || obj.blockerCommentUrl, "");
   const startCommentUrl = safeText(obj.startCommentUrl, "");
-  const filesChanged = normalizeStringArray(obj.filesChanged);
 
   // Bootstrap-leak guard: if Claude reports bootstrap/agent-context files as changed,
   // do NOT pass evidence — treat the lane as blocked so the handler surfaces it.
-  const leaked = filesChanged.filter(isBootstrapLeakPath);
+  // It reads every string in the raw field: the path list below leaves odd items
+  // out (#2621 P6), and a leaked name in one of them must still stop the lane.
+  const leaked = stringLeaves(obj.filesChanged).filter(isBootstrapLeakPath);
   if (leaked.length > 0) {
     throw new Error(`patch blocked: bootstrap/agent-context files reported as changed (${leaked.join(", ")})`);
   }
@@ -1080,27 +821,31 @@ function normalizePatchResponse(obj, options = {}) {
     else statusRaw = "done";
   }
 
+  const violations = [];
+  let subagentReport;
+  if (options.fanout === true) {
+    // Prefer the model's own bounded report; when absent in runner context,
+    // the deterministic session-transcript fallback (#1855 item 2) already
+    // ran — an honest spawn is never lost to flaky self-reporting.
+    subagentReport = obj.subagentReport === undefined && options.subagentReportFallback
+      ? options.subagentReportFallback
+      : normalizeFanoutSubagentReport(obj.subagentReport, options, violations);
+  }
+
   const result = {
     status: statusRaw,
     bridgeContractVersion: PATCH_BRIDGE_CONTRACT_VERSION,
     summary: safeText(obj.summary, `GitHub patch ${statusRaw}`),
-    tests: normalizeStringArray(obj.tests),
-    filesChanged,
-    risks: normalizeStringArray(obj.risks),
+    // #2621 P6: tests, filesChanged, risks and, when an item was not a string,
+    // contractViolations (the writeSet ones included).
+    ...normalizePatchLists(obj, violations),
   };
   if (safeText(obj.branch, "")) result.branch = safeText(obj.branch);
   if (startCommentUrl) result.startCommentUrl = startCommentUrl;
   if (prUrl) result.prUrl = prUrl;
   if (doneCommentUrl) result.doneCommentUrl = doneCommentUrl;
   if (blockCommentUrl) result.blockCommentUrl = blockCommentUrl;
-  if (options.fanout === true) {
-    // Prefer the model's own bounded report; when absent in runner context,
-    // the deterministic session-transcript fallback (#1855 item 2) already
-    // ran — an honest spawn is never lost to flaky self-reporting.
-    result.subagentReport = obj.subagentReport === undefined && options.subagentReportFallback
-      ? options.subagentReportFallback
-      : normalizeFanoutSubagentReport(obj.subagentReport, options);
-  }
+  if (subagentReport) result.subagentReport = subagentReport;
 
   if (!prUrl && !doneCommentUrl && !blockCommentUrl && options.runnerContext !== true) {
     // Runner context (#1855): the docker runner owns commit/push/PR — a
@@ -1202,7 +947,7 @@ function writeSetPatternToRegExp(pattern) {
 function filesOutsideDeclaredWriteSet(filesChanged, declaredWriteSet) {
   if (!Array.isArray(declaredWriteSet) || declaredWriteSet.length === 0) return [];
   const matchers = declaredWriteSet.map(writeSetPatternToRegExp);
-  return normalizeStringArray(filesChanged)
+  return filesChanged
     .map(normalizeRepoPath)
     .filter((file) => !matchers.some((re) => re.test(file)));
 }
@@ -2728,11 +2473,20 @@ async function main() {
   const message = readBridgeMessage(flags);
   if (!message) die("missing --message");
 
-  if (isPatchIntent(message)) {
-    await runPatchMode(message, flags);
-    return;
+  // #2621 P6: fail closed instead of answering an analysis task from the
+  // patch bridge. The text alone does not tell, because an analysis task can
+  // quote a PR; only an analysis call of the handler sets the payload file.
+  // The line has the shape the piri patch bridge writes.
+  if (!isPatchIntent(message) || safeText(process.env.A2A_ANALYSIS_PAYLOAD_FILE).trim()) {
+    process.stderr.write(`A2A_BRIDGE_ERROR=${JSON.stringify({
+      code: "patch_bridge_wrong_intent",
+      message: "claude-a2a-patch-bridge is patch-only; use claude-a2a-analysis-bridge.mjs for analysis",
+      bridgeAdapter: "claude_code",
+      bridgeContractVersion: PATCH_BRIDGE_CONTRACT_VERSION,
+    })}\n`);
+    process.exit(2);
   }
-  await runAnalysisMode(message, flags);
+  await runPatchMode(message, flags);
 }
 
 // Run main() only when invoked directly as a CLI (systemd/container/tests always
@@ -2747,7 +2501,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 // side-effect-free (main() only runs when invoked as the entrypoint above), so
 // these can be exercised directly instead of only through a spawned process.
 export const __test = Object.freeze({
-  normalizeAnalysisResponse,
+  normalizePatchResponse,
   childOutputExcerpt,
   toolError,
   firstSentence,

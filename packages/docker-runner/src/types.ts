@@ -168,7 +168,6 @@ export interface RunnerClaudeTurnBudgetProjection {
     "canonical_bridge_default",
     "fanout_hard_cap",
   ];
-  analysis: RunnerClaudeTurnBudgetValue;
   agenticPatch: RunnerClaudeTurnBudgetValue;
   deterministicSingleShot: RunnerClaudeTurnBudgetValue;
   fanoutPatch: RunnerClaudeTurnBudgetValue;
@@ -176,7 +175,7 @@ export interface RunnerClaudeTurnBudgetProjection {
 
 export interface RunnerClaudeTurnBudgetDiagnostic extends RunnerClaudeTurnBudgetValue {
   schemaVersion: "a2a.claude.turn-budget.v1";
-  mode: "analysis" | "agentic-patch" | "deterministic-single-shot" | "fanout-patch";
+  mode: "agentic-patch" | "deterministic-single-shot" | "fanout-patch";
   outcome: "success" | "failure";
   turnsUsed?: number;
   invocationCount?: number;
@@ -1420,6 +1419,7 @@ export interface RunnerSubagentReportEntry {
 export interface RunnerSubagentReport {
   count: number;
   entries: RunnerSubagentReportEntry[];
+  contractViolations?: string[]; // writeSet items the bridge left out because they are not paths (#2621 P6)
 }
 
 export interface RunnerResult {

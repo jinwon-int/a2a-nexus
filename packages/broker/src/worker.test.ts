@@ -2050,7 +2050,7 @@ test("dynamic subagent runtime consults Phase-1 deciders and produces a redacted
     "const chunks = []; for await (const chunk of process.stdin) chunks.push(chunk);",
     "const task = JSON.parse(Buffer.concat(chunks).toString('utf8'));",
     "const reportEntries = [",
-    "  { role: task.payload?.reportedRole ?? 'explorer', id: 'helper-explorer', writeSet: [], status: 'complete', output: task.payload?.preRedacted ? 'read <private-dir> then notify telegram:<redacted-target>' : task.payload?.preTruncated ? 'bounded clean prefix' : 'read /root/.openclaw/config then TOKEN=runtime-synthetic', redacted: task.payload?.preRedacted === true, truncated: task.payload?.preTruncated === true },",
+    "  { role: task.payload?.reportedRole ?? 'explorer', id: 'helper-explorer', writeSet: task.payload?.reportedWriteSet ?? [], status: 'complete', output: task.payload?.preRedacted ? 'read <private-dir> then notify telegram:<redacted-target>' : task.payload?.preTruncated ? 'bounded clean prefix' : 'read /root/.openclaw/config then TOKEN=runtime-synthetic', redacted: task.payload?.preRedacted === true, truncated: task.payload?.preTruncated === true },",
     "  { role: 'verifier', id: 'helper-verifier', writeSet: [], status: 'complete', output: task.payload?.preRedacted || task.payload?.preTruncated ? 'tests pass' : 'notify telegram:123456789 after tests pass' },",
     "];",
     "if (task.payload?.reverseReport === true) reportEntries.reverse();",
@@ -2061,6 +2061,7 @@ test("dynamic subagent runtime consults Phase-1 deciders and produces a redacted
     "  plan: process.env.A2A_SUBAGENT_PLAN,",
     "  brief: task.subagentContextBrief ?? null,",
     "  subagentReport: { count: 2, entries: reportEntries },",
+    "  contractViolations: task.payload?.reportedViolations,",
     "} } }));",
   ].join("\n"));
   const handler = createExternalWorkerHandler({
@@ -2130,6 +2131,22 @@ test("dynamic subagent runtime consults Phase-1 deciders and produces a redacted
   } as never;
   const duplicateRole = await handler(duplicateRoleTask) as { error: { code: string } };
   assert.equal(duplicateRole.error.code, "subagent_report_duplicate_role");
+
+  const withPayload = (extra: Record<string, unknown>) => ({
+    ...(task as Record<string, unknown>),
+    payload: { ...((task as { payload: Record<string, unknown> }).payload), ...extra },
+  }) as never;
+  const exceeded = await handler(withPayload({ reportedWriteSet: ["src/outside-the-plan.ts"] })) as { error: { code: string } };
+  assert.equal(exceeded.error.code, "subagent_report_write_set_exceeded");
+  // #2621 P6: the bridge left an item out of the write set, so this gate cannot
+  // compare it with the plan. Records about other fields do not concern it.
+  const record = "subagentReport.entries[0].writeSet[1]: object";
+  const unreadable = await handler(withPayload({ reportedViolations: ["tests[0]: object", record] })) as { error: { code: string; details: Record<string, unknown> } };
+  assert.equal(unreadable.error.code, "subagent_report_write_set_unreadable");
+  assert.deepEqual(unreadable.error.details.contractViolations, [record]);
+  const textOnly = await handler(withPayload({ reportedViolations: ["tests[0]: object"] })) as { result: { output: Record<string, unknown> } };
+  assert.deepEqual(textOnly.result.output.contractViolations, ["tests[0]: object"]);
+  assert.ok(textOnly.result.output.subagentEvidence);
 
   const rejectHandler = createExternalWorkerHandler({
     command: process.execPath,

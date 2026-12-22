@@ -2008,6 +2008,36 @@ test("Hermes bridge keeps object list items and reports contractViolations inste
   }
 });
 
+test("Hermes bridge: one status rule, and an unknown or missing status is schema_invalid, never done (#2621 P6)", () => {
+  const { status: _status, ...withoutStatus } = HERMES_ANALYSIS;
+  const runs = [
+    ["DONE", "done"], ["block", "blocked"], ["source_blocked", "blocked"],
+    ["completed", undefined, "completed"], [undefined, undefined, "undefined"], [["done"], undefined, "array"],
+  ];
+  for (const [status, expected, label] of runs) {
+    const tempDir = mkdtempSync(join(tmpdir(), "hermes-a2a-bridge-status-"));
+    try {
+      const answer = JSON.stringify({ ...withoutStatus, status });
+      const result = runHermesUsageBridge(tempDir, [
+        "console.error('session_id: status-session');",
+        `console.log(${JSON.stringify(answer)});`,
+      ], [{ id: "status-session", input: 1, output: 1, calls: 1 }]);
+      if (expected) {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(JSON.parse(JSON.parse(result.stdout).payloads[0].text).status, expected);
+        continue;
+      }
+      assert.equal(result.status, 1, answer);
+      assert.equal(result.stdout, "");
+      const [record] = hermesBridgeErrorRecords(result.stderr);
+      assert.deepEqual([record.code, record.stage, record.failureShape], ["analysis_bridge_invalid_shape", "validate", "schema_invalid"]);
+      assert.equal(result.stderr.trimEnd().split("\n").at(-1), `invalid Hermes analysis JSON schema: Hermes response status must be done|blocked, got ${label}`);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+});
+
 // #2621 P4a: hermes calls the lib parseRepoMap(env, "A2A_HERMES_ANALYSIS")
 // instead of its former private copy. Through the real bridge process, pin
 // that the hermes-prefixed repo-map/root names still pick the source root and
@@ -2080,11 +2110,12 @@ test("#2621 Hermes bridge lets the generic A2A_ANALYSIS_ repo map and repo root 
   for (const run of runs) assertProbeRoot(run, GENERIC_ROOT_MARKER, HERMES_ROOT_MARKER);
 });
 
-// #2621 P4a: the payload/repo/path helpers come from the lib (13 imported;
+// #2621 P4a: the payload/repo/path helpers come from the lib (12 imported;
 // repoFromEvidenceRef only runs inside the lib's collectRepos). A re-added
 // private copy would fork their behavior from danso/piri again unnoticed.
+// safeText moved on to source-carriers.mjs with P6 (source-carriers.test.mjs).
 const SHARED_SOURCE_BUNDLE_HELPERS = [
-  "safeText", "parseJsonObject", "extractBalancedJson", "extractPayload", "parseRepoMap", "toArray", "collectRepos",
+  "parseJsonObject", "extractBalancedJson", "extractPayload", "parseRepoMap", "toArray", "collectRepos",
   "collectPathValues", "isSafeRelativePath", "insideRoot", "walkTree", "resolveRepoRoot", "defaultAnalysisPaths",
 ];
 

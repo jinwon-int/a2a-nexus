@@ -42,9 +42,14 @@ import {
 	extractPayload,
 	payloadFromStructuredEnv,
 	positiveIntegerEnv,
-	safeText,
 } from "./lib/analysis-source-bundle.mjs";
-import { normalizeAnalysisLists, sourceCarrierStatsFromEnv } from "./lib/source-carriers.mjs";
+import {
+	normalizeAnalysisLists,
+	normalizeAnalysisStatus,
+	rejectedValueLabel,
+	sourceCarrierStatsFromEnv,
+	trimmedText as safeText,
+} from "./lib/source-carriers.mjs";
 import { redactSecrets } from "./lib/secret-redaction.mjs";
 import { truncateUtf16Safe, truncateUtf8ToBytesSafe } from "./lib/utf8-byte-budget.mjs";
 
@@ -235,8 +240,8 @@ function normalizeResponse(parsed) {
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 		throw new Error("piri response JSON must be an object");
 	}
-	const statusRaw = safeText(parsed.status, "").toLowerCase();
-	if (!["done", "blocked"].includes(statusRaw)) throw new Error(`piri response status must be done|blocked, got ${statusRaw || "<missing>"}`);
+	const status = normalizeAnalysisStatus(parsed.status);
+	if (!status) throw new Error(`piri response status must be done|blocked, got ${rejectedValueLabel(parsed.status)}`);
 	const verdictRaw = safeText(parsed.verdict, "").toLowerCase();
 	const verdict = ["pass", "passed", "approve", "approved"].includes(verdictRaw)
 		? "pass"
@@ -244,8 +249,8 @@ function normalizeResponse(parsed) {
 			? "fail"
 			: "";
 	return {
-		status: statusRaw,
-		summary: safeText(parsed.summary, statusRaw === "blocked" ? "analysis blocked" : "analysis complete"),
+		status,
+		summary: safeText(parsed.summary, status === "blocked" ? "analysis blocked" : "analysis complete"),
 		...normalizeAnalysisLists(parsed),
 		// #2351: the structured review-lineage block is validated by the worker
 		// producer; pass it through untouched so a fail verdict can be reported.

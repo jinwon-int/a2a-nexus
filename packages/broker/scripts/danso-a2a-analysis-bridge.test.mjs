@@ -557,3 +557,24 @@ test("danso normalizeResponse keeps object list items and reports contractViolat
 	});
 	assert.equal(result.status, "done", "the status is not changed by a contract violation");
 });
+
+test("danso status: the two older spellings of blocked are accepted, anything else is rejected (#2621 P6)", () => {
+	const base = { findings: ["f"], risks: [], recommendations: [], evidenceRefs: ["#1"] };
+	for (const [status, expected] of [["done", "done"], [" Done ", "done"], ["BLOCKED", "blocked"], ["block", "blocked"], ["source_blocked", "blocked"]]) {
+		const result = __test.normalizeResponse({ ...base, status });
+		assert.equal(result.status, expected, status);
+		assert.equal(result.summary, expected === "blocked" ? "analysis blocked" : "analysis complete");
+		assert.equal(__test.extractContractJson(`초안 {"status":"draft"} 다음은 ${JSON.stringify({ ...base, status })} 끝.`).status, status);
+	}
+	for (const [status, label] of [["maybe", "maybe"], [undefined, "undefined"], ["", "string"], [1, "number"]]) {
+		assert.throws(() => __test.normalizeResponse({ ...base, status }), { message: `danso response status must be done|blocked, got ${label}` });
+		// The last answer counts with the status it states, also after an example that says `done`.
+		assert.throws(
+			() => __test.extractContractJson(`예: {"status":"done","summary":"example"} 최종: ${JSON.stringify({ ...base, status })}`),
+			{ message: `danso response status must be done|blocked, got ${label}` },
+		);
+	}
+	assert.equal(__test.extractContractJson('{"status":"block"}').status, "block", "a usable status alone is still an answer");
+	// Another key or status alone can be quoted code after the answer.
+	assert.equal(__test.extractContractJson(`${JSON.stringify({ ...base, status: "blocked" })} 참고: {"status":"open"}`).status, "blocked");
+});

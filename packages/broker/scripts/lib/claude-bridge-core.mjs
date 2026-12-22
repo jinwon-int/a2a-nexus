@@ -1,24 +1,19 @@
-// Helpers shared by the two Claude bridges (#2621 P5).
+// Helpers of the two Claude bridges (#2621 P5, P6).
 //
-// Moved verbatim from claude-a2a-analysis-bridge.mjs and
-// claude-a2a-patch-bridge.mjs, which each carried a byte-identical copy (the
-// 12-16 remeasure, item E). Only identical functions live here. These stay in
-// the bridges because the two copies differ, until #2621 P6 converges them:
-// - spawnWithProcessGroupKill: the patch bridge can write `input` to the
-//   child's stdin (#2314).
-// - die: different fallback message.
-// - extractAnalysisJsonFromClaudeOutput: the analysis bridge classifies the
-//   failure for telemetry (AnalysisBridgeFailure).
-// - main.
+// P5 moved the functions both bridges carried verbatim here. P6 added the two
+// whose copies differed: spawnWithProcessGroupKill (one version, with the
+// optional stdin `input` of #2314) and die (the fallback text is an argument).
+// The analysis-JSON readers below (hasExplicitAnalysisJsonShape,
+// findAnalysisJson, proseAnalysisFromClaudeText and the text checks they use)
+// serve only the analysis bridge since P6 removed the patch bridge's analysis
+// mode.
 // buildClaudeChildEnv is identical but reads each bridge's own
-// SAFE_CHILD_ENV_KEYS allowlist, and the two allowlists differ, so it stays too.
-// redactSecrets is in ./secret-redaction.mjs (#2621 P3).
-//
-// safeText here is the Claude bridges' variant: undefined or null gives the
-// fallback, anything else String(value), no trim. Other bridges and libs carry
-// a safeText that trims and keeps strings only, so a number or object becomes
-// the fallback. Do not swap one for the other.
+// SAFE_CHILD_ENV_KEYS allowlist, and the two allowlists differ, so it stays in
+// the bridges. redactSecrets is in ./secret-redaction.mjs (#2621 P3).
 
+import { spawn } from "node:child_process";
+import { redactSecrets } from "./secret-redaction.mjs";
+import { normalizeAnalysisStatus } from "./source-carriers.mjs";
 import { truncateUtf16Safe } from "./utf8-byte-budget.mjs";
 
 // Kill an entire process group. On Linux, a negative pid sends the signal to
@@ -32,9 +27,100 @@ export function killProcessGroup(pid, signal = "SIGKILL") {
   }
 }
 
-export function safeText(value, fallback = "") {
+// Spawn a child with its own process group (detached) and a hard timeout
+// (#1129). When the timeout fires, the ENTIRE process group gets SIGTERM, and
+// SIGKILL 2 s later. The promise does not wait for either: both bridges exit on
+// the timeout error, so a grandchild that ignores SIGTERM still outlives them
+// (#2679). Returns the same shape as spawnSync: { status, signal, stdout,
+// stderr, error }.
+export function spawnWithProcessGroupKill(bin, args, opts) {
+  const timeoutMs = opts.timeout;
+  const { input, ...spawnOpts } = opts;
+  const hasInput = typeof input === "string";
+  // stdin is closed ("ignore") unless the caller supplies `input`: leaving it
+  // open as a never-written pipe makes Claude Code CLI stall ~3 s waiting for
+  // piped input and emit a "no stdin data received" warning on stderr that then
+  // masks the real failure output in error excerpts (#1337 ENV1 residual).
+  // With `input` (#2314: prompts too large for one argv string) the pipe is
+  // written in full and closed immediately, so the CLI never waits on it.
+  const child = spawn(bin, args, {
+    ...spawnOpts,
+    detached: true,
+    timeout: undefined,
+    stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"],
+  });
+  if (hasInput && child.stdin) {
+    // A child that exits before draining stdin raises EPIPE on the pipe; the
+    // exit status/stderr already carry the real failure, so do not crash.
+    child.stdin.on("error", () => {});
+    child.stdin.end(input, "utf8");
+  }
+
+  let stdout = "";
+  let stderr = "";
+  let killedByTimeout = false;
+  let timer = null;
+
+  return new Promise((resolve) => {
+    if (child.stdout) {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        if (stdout.length < (opts.maxBuffer ?? 8 * 1024 * 1024)) stdout += chunk;
+      });
+    }
+    if (child.stderr) {
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        if (stderr.length < (opts.maxBuffer ?? 8 * 1024 * 1024)) stderr += chunk;
+      });
+    }
+
+    function finish(status, signal, error) {
+      if (timer) { clearTimeout(timer); timer = null; }
+      // If the child process group might still have survivors, nuke it.
+      if (child.pid && !killedByTimeout) {
+        killProcessGroup(child.pid, "SIGKILL");
+      }
+      resolve({ status: status ?? null, signal, stdout, stderr, error: error ?? null });
+    }
+
+    child.on("error", (err) => finish(null, null, err));
+    child.on("close", (code, sig) => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      // Already resolved inside the timeout handler.
+      if (killedByTimeout) return;
+      resolve({ status: code, signal: sig ?? null, stdout, stderr, error: null });
+    });
+
+    if (timeoutMs && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        killedByTimeout = true;
+        if (child.pid) {
+          killProcessGroup(child.pid, "SIGTERM");
+          setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2000);
+        }
+        // Don't wait for close; resolve immediately with a synthetic timeout error.
+        finish(null, "SIGKILL", new Error(`spawn timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+    }
+  });
+}
+
+// Text as the Claude bridges read it: undefined or null gives the fallback,
+// anything else String(value), never trimmed. The opposite rule is
+// `trimmedText` in source-carriers.mjs (only non-blank strings, trimmed; a
+// number or an object is the fallback). Both bridges import this one as
+// `safeText`; never swap one for the other (#2621 P6).
+export function stringText(value, fallback = "") {
   if (value === undefined || value === null) return fallback;
   return String(value);
+}
+
+// One redacted line on stderr, then exit 1. `fallback` is the text for an
+// error that carries no message.
+export function die(message, fallback = "Claude Code bridge failed") {
+  process.stderr.write(`${redactSecrets(stringText(message, fallback))}\n`);
+  process.exit(1);
 }
 
 // Failure excerpt that keeps BOTH streams. Using stderr-or-stdout loses the
@@ -43,8 +129,8 @@ export function safeText(value, fallback = "") {
 // exit-1 cause across repeated environment-class failures on one worker class).
 export function childOutputExcerpt(child, perStreamLimit = 2000) {
   const parts = [];
-  const stderrText = safeText(child.stderr).trim();
-  const stdoutText = safeText(child.stdout).trim();
+  const stderrText = stringText(child.stderr).trim();
+  const stdoutText = stringText(child.stdout).trim();
   if (stderrText) parts.push(`stderr: ${truncateUtf16Safe(stderrText, perStreamLimit)}`);
   if (stdoutText) parts.push(`stdout: ${truncateUtf16Safe(stdoutText, perStreamLimit)}`);
   return parts.join("\n") || "no output captured";
@@ -72,12 +158,14 @@ export function positiveInteger(value, fallback) {
   return fallback;
 }
 
+// `status` is not part of the shape (#2621 P6): an answer with the summary and
+// the four lists but no usable status must reach the bridge's status check and
+// fail there, not fall through to the prose recovery below, which says `done`.
 export function hasExplicitAnalysisJsonShape(value) {
   return Boolean(
     value &&
       typeof value === "object" &&
       !Array.isArray(value) &&
-      typeof value.status === "string" &&
       typeof value.summary === "string" &&
       Array.isArray(value.findings) &&
       Array.isArray(value.risks) &&
@@ -121,7 +209,7 @@ export function extractBalancedJsonObjects(text) {
 }
 
 export function parseJsonCandidate(text) {
-  const trimmed = safeText(text).trim();
+  const trimmed = stringText(text).trim();
   if (!trimmed) throw new Error("empty JSON text");
   try {
     return JSON.parse(trimmed);
@@ -139,20 +227,20 @@ export function parseJsonCandidate(text) {
 }
 
 export function looksJsonLikeText(value) {
-  const trimmed = safeText(value).trim();
+  const trimmed = stringText(value).trim();
   return trimmed.startsWith("{") || trimmed.startsWith("[") || /^```json\b/i.test(trimmed);
 }
 
 export function firstSentence(text, max = 240) {
   // #2533 review: a non-finite or < 1 max falls back to the default.
   const limit = Number.isFinite(max) && max >= 1 ? max : 240;
-  const compact = safeText(text).replace(/\s+/g, " ").trim();
+  const compact = stringText(text).replace(/\s+/g, " ").trim();
   if (compact.length <= limit) return compact;
   return `${truncateUtf16Safe(compact, limit - 1).trim()}…`;
 }
 
 export function isProbablyClaudeErrorText(text) {
-  return /\b(error|failed|failure|auth|authentication|permission denied|unauthorized|cancelled|canceled|timeout|rate limit)\b/i.test(safeText(text));
+  return /\b(error|failed|failure|auth|authentication|permission denied|unauthorized|cancelled|canceled|timeout|rate limit)\b/i.test(stringText(text));
 }
 
 export function collectClaudeTextPayloads(value, source = "stdout", depth = 0) {
@@ -206,12 +294,28 @@ export function findAnalysisJson(value, depth = 0) {
   return null;
 }
 
+const ANSWER_KEY_PATTERN = /"(status|summary|findings|risks|recommendations|evidenceRefs)"\s*:/g;
+const ANSWER_STATUS_PATTERN = /"status"\s*:\s*"([^"]*)"/g;
+
+// True when the text holds a JSON answer, incomplete or cut off, that does not
+// say `done` (#2621 P6). Two answer keys make an answer; one alone can be
+// quoted code. The last status counts, as it does for complete answers.
+function holdsAnswerOtherThanDone(text) {
+  const keys = new Set([...text.matchAll(ANSWER_KEY_PATTERN)].map((match) => match[1]));
+  const status = [...text.matchAll(ANSWER_STATUS_PATTERN)].at(-1)?.[1];
+  return keys.size > 1 && normalizeAnalysisStatus(status) !== "done";
+}
+
+// An answer in prose still counts, as `done`. That must not overrule a status
+// the text itself states, so such a text is skipped and the bridge fails the
+// lane.
 export function proseAnalysisFromClaudeText(outer) {
   for (const { source, text } of collectClaudeTextPayloads(outer)) {
     const trimmed = text.trim();
     if (trimmed.length < 20) continue;
     if (looksJsonLikeText(trimmed)) continue;
     if (isProbablyClaudeErrorText(trimmed)) continue;
+    if (holdsAnswerOtherThanDone(trimmed)) continue;
     return {
       status: "done",
       summary: firstSentence(trimmed),
@@ -227,5 +331,5 @@ export function proseAnalysisFromClaudeText(outer) {
 
 // Sanitize the session id into a safe directory segment.
 export function sanitizeSessionSegment(id) {
-  return safeText(id).replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 64) || "default";
+  return stringText(id).replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 64) || "default";
 }
