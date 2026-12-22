@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawnSync, spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1717,4 +1717,85 @@ test('CLI takes several manifests, reports each round, and never prints the secr
     rmSync(dir, { recursive: true, force: true });
     await broker.close();
   }
+});
+
+// ─── #2669 S4: wait for the round and report stage times ────────────────────
+
+async function withWaitCli(mode, count, body) {
+  const broker = await startBrokerProcess(mode);
+  const dir = mkdtempSync(join(tmpdir(), 'a2a-dispatch-wait-'));
+  const args = Array.from({ length: count }, (_, i) => {
+    const file = join(dir, `m${i + 1}.json`);
+    writeFileSync(file, JSON.stringify(makeJointInput(broker.url, i + 1).manifest));
+    utimesSync(file, new Date(), new Date(Date.now() - 90_000)); // prepared 90 s ago
+    return ['--manifest', file];
+  }).flat();
+  const run = (...extra) => {
+    const proc = spawnSync(process.execPath, [SCRIPT, ...args, ...extra], { encoding: 'utf8', env: { ...process.env, A2A_EDGE_SECRET: SECRET } });
+    assert.ok(!`${proc.stdout}${proc.stderr}`.includes(SECRET));
+    return proc;
+  };
+  try {
+    await body(run, dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await broker.close();
+  }
+}
+
+test('--wait prints stage times, saves owner-only records, and names the gate command (#2669)', async () => {
+  await withWaitCli('finished', 1, (run, dir) => {
+    const tasksDir = join(dir, 'out');
+    assert.equal(run('--wait', '--tasks-dir', tasksDir).status, 0);
+    chmodSync(join(tasksDir, 'joint-r1.tasks.json'), 0o644); // an overwrite must tighten it again
+    const proc = run('--wait', '--tasks-dir', tasksDir);
+    assert.equal(proc.status, 0, proc.stderr);
+    assert.match(proc.stdout, /lane id +target +status +before send +queue +work +model +detect/);
+    assert.match(proc.stdout, /joint-r1:1 +worker-1 +succeeded +9\d\.\d +0\.0 +0\.0 +1\.5/);
+    assert.match(proc.stdout, /ready for a finalizer draft: 2\/2 lanes count\. This is not a verdict\./);
+    assert.doesNotMatch(proc.stdout, /FINAL\b|no blocking defect/);
+
+    const file = join(tasksDir, 'joint-r1.tasks.json');
+    assert.ok(proc.stdout.includes(`--tasks ${file} --round joint-r1`));
+    assert.deepEqual([statSync(file).mode & 0o777, statSync(tasksDir).mode & 0o777], [0o600, 0o700]);
+    const draft = join(dir, 'draft.md');
+    writeFileSync(draft, 'Both lanes agree: joint-r1:1, joint-r1:2.');
+    const gate = spawnSync(process.execPath, [join(__dirname, 'a2ad-finalizer-gate.mjs'), '--tasks', file, '--round', 'joint-r1', '--draft', draft, '--json'], { encoding: 'utf8' });
+    assert.equal(JSON.parse(gate.stdout).verdict, 'FINAL', gate.stderr);
+  });
+});
+
+test('--wait covers several rounds and exits 1 when one is not ready (#2669)', async () => {
+  await withWaitCli('finished-one-failed', 2, (run) => {
+    const proc = run('--wait', '--json');
+    assert.equal(proc.status, 1);
+    const { ok, wait } = JSON.parse(proc.stdout);
+    assert.deepEqual([ok, wait.ready, wait.rounds.map((r) => [r.roundId, r.settled, r.ready])], [true, false, [['joint-r1', true, false], ['joint-r2', true, true]]]);
+    assert.deepEqual(wait.rounds[0].missing.map((l) => l.taskId), ['joint-r1:1']);
+    assert.ok(!proc.stdout.includes('no blocking defect'), 'the report carries no results');
+  });
+  await withWaitCli('finished-one-failed', 1, (run) => {
+    const proc = run('--wait');
+    assert.equal(proc.status, 1);
+    assert.match(proc.stderr, /NOT READY: 1\/2 lanes count\.\n  joint-r1:1: failed/);
+  });
+});
+
+test('--wait does not wait on an incomplete dispatch or a dry run, and checks its options (#2669)', async () => {
+  await withWaitCli('fail-first', 1, (run) => {
+    const incomplete = run('--wait');
+    assert.equal(incomplete.status, 1);
+    assert.match(incomplete.stderr, /not waiting: the dispatch is incomplete/);
+    const plan = run('--wait', '--dry-run', '--json');
+    assert.deepEqual([plan.status, JSON.parse(plan.stdout).wait], [0, undefined]);
+    for (const [extra, message] of [
+      [['--wait', '--wait-timeout-min', '0'], /whole number from 1 to 360/],
+      [['--wait', '--wait-timeout-min', '1.5'], /whole number from 1 to 360/],
+      [['--tasks-dir', 'x'], /--tasks-dir needs --wait/],
+    ]) {
+      const bad = run(...extra);
+      assert.equal(bad.status, 1);
+      assert.match(bad.stderr, message);
+    }
+  });
 });

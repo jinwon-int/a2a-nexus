@@ -512,6 +512,12 @@
       "note": "Broker-id routing CLI (a2a-broker-id-routing.mjs); previously reachable only via npm routing:broker-id:test, which no CI job runs (#2257 B3)."
     },
     {
+      "file": "scripts/lib/round-wait.test.mjs",
+      "class": "gate",
+      "round": null,
+      "note": "Round wait loop, stage durations and finalizer readiness used by a2a-dispatch-round --wait (#2669 S4)."
+    },
+    {
       "file": "scripts/a2a-dispatch-round.test.mjs",
       "class": "gate",
       "round": null,

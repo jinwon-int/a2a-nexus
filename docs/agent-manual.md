@@ -249,6 +249,9 @@ To send several independent analysis rounds that are ready together, repeat
 [Several independent rounds in one run](a2ad-round-dispatch.md#several-independent-rounds-in-one-run).
 
 `--verify` reads tasks after submission; **it does not wait for completion**.
+`--wait` does, and reports the time spent per stage; see
+[Wait for the round](a2ad-round-dispatch.md#wait-for-the-round-and-see-where-the-time-went).
+Without it:
 Persist the exact task IDs and poll `GET /tasks/:id` with the same edge-secret,
 requester-id and requester-role headers described in the
 [broker request contract](a2ad-round-dispatch.md#broker-request-contract).

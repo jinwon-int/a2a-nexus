@@ -25,6 +25,8 @@
 
 ## S4 one command
 
-- [ ] `--wait` with event stream and polling fallback
-- [ ] Stage table: plan, create, claim, complete, detect, gate
+- [x] `--wait` by polling (no event stream, see spec)
+- [x] Stage table: before send, queue, work, model, detect
+- [x] Gate readiness and owner-only task records for the gate
+- [ ] Stage tables of 20 real rounds, and the cause of the long waits
 - [ ] Five rounds with 30 s or less from the last lane to the gate result

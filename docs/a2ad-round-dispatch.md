@@ -669,6 +669,46 @@ With `--json`, the output has a `rounds` array. Each entry carries `roundId`,
 `subject`, `started`, and the fields a single run prints. The output for one
 manifest is unchanged.
 
+### Wait for the round and see where the time went
+
+`--wait` keeps the command running until every dispatched lane is settled, then
+prints the seconds spent per stage (#2669). It works with one or several manifests.
+
+```bash
+A2A_EDGE_SECRET=... npm run dispatch:round -- --manifest round.json \
+  --wait --tasks-dir ./private/round-out
+```
+
+| Column | From | To |
+|---|---|---|
+| before send | `defaults.payload.planDecidedAt` if set, else the manifest file's last write | task created |
+| queue | task created | claimed by the worker |
+| work | claimed | completed |
+| model | the model run inside `work`, as reported by the lane | |
+| detect | completed | seen by this command |
+
+`before send` covers everything between finishing the manifest and sending it, such
+as waiting for an approval. Copying the manifest without its timestamp resets it. A
+dash means the value is unknown, for example when two clocks disagree or a lane
+finished before the wait began.
+
+- It polls `GET /tasks/:id` every 5 seconds and changes nothing on the broker.
+- `blocked` counts as settled, because it waits for an operator. A lane that stays
+  unreadable for 5 minutes, or reports a status outside the known vocabulary three
+  times in a row, ends the wait for that lane.
+- `--wait-timeout-min` sets the limit (default 60, maximum 360). It only stops the
+  wait. The tasks keep running, and repeating the command resumes the wait.
+- It does not start waiting when the dispatch is incomplete.
+- At the end it says whether the round is **ready for a finalizer draft**: whether
+  `a2ad-finalizer-gate.mjs` would accept it once a draft cites the evidence. That is
+  not a verdict. Exit 0 needs every round to be ready.
+- `--tasks-dir` saves the full task records for the gate, readable by the owner
+  only. They contain prompts and results, so keep them private. The stage report
+  itself carries only ids, statuses, and durations.
+
+A round can take longer than one agent turn. Run the command detached and read its
+output, instead of holding the turn open.
+
 ## Safety
 
 This command creates broker tasks (the dispatch itself). It never deploys,
