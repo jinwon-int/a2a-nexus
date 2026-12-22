@@ -464,7 +464,7 @@ function buildRunnerTask(task, env = process.env) {
   }
 
   // Carry workerModel/workerThinking overrides from task payload to runner task
-  const { model: effectiveModel } = resolveWorkerModel(task, env);
+  const { model: effectiveModel } = resolveWorkerModel(task, env, { dockerLane: true });
   const { thinking: effectiveThinking } = resolveWorkerThinking(task, env);
   runnerTask.workerModel = effectiveModel;
   runnerTask.workerThinking = effectiveThinking;
@@ -533,7 +533,7 @@ const GITHUB_READ_ONLY_VALIDATION_MODES = new Set([
  * Returns { model, fromPayload } where fromPayload=true means the model
  * came from the task payload override.
  */
-function workerModelEnvCandidates(env = process.env) {
+function workerModelEnvCandidates(env = process.env, { dockerLane = false } = {}) {
   // Profile-aware priority order (#2155). The previous fixed list never
   // considered A2A_PIRI_MODEL and always led with A2A_CODEX_MODEL, so a
   // piri-profile node (see normalizedPatchCommandProfile) with a stale
@@ -545,11 +545,20 @@ function workerModelEnvCandidates(env = process.env) {
   // #2315: the danso docker patch lane leads with its own A2A_DANSO_MODEL the
   // same way; every other profile's order is unchanged.
   const patchProfile = normalizedPatchCommandProfile(env);
+  // #2677: a claude-code container gets no model but this one, and its bridge
+  // drops a non-Claude id, so a stale A2A_CODEX_MODEL made the CLI run without
+  // --model. The Claude model leads there, and in the other lanes only when the
+  // analysis bridge is declared Claude too: the codex analysis bridge takes the
+  // model resolved here over its own A2A_CODEX_MODEL.
+  const claudeLeads = patchProfile === "claude-code"
+    && (dockerLane || declaredAnalysisBridgeAdapter(env) === "claude_code");
   const laneCandidates = patchProfile === "piri"
     ? [env.A2A_PIRI_MODEL, env.A2A_CODEX_MODEL, env.A2A_CLAUDE_MODEL]
     : patchProfile === "danso"
       ? [env.A2A_DANSO_MODEL, env.A2A_CODEX_MODEL, env.A2A_CLAUDE_MODEL, env.A2A_PIRI_MODEL]
-      : [env.A2A_CODEX_MODEL, env.A2A_CLAUDE_MODEL, env.A2A_PIRI_MODEL];
+      : claudeLeads
+        ? [env.A2A_CLAUDE_MODEL, env.A2A_CODEX_MODEL, env.A2A_PIRI_MODEL]
+        : [env.A2A_CODEX_MODEL, env.A2A_CLAUDE_MODEL, env.A2A_PIRI_MODEL];
   return [
     ...laneCandidates,
     env.A2A_OPENCLAW_MODEL,
@@ -569,7 +578,7 @@ function isAllowedWorkerModelName(model) {
   return ALLOWED_WORKER_MODELS.includes(value) || ALLOWED_WORKER_MODELS.includes(canonicalizeWorkerModel(value));
 }
 
-function resolveWorkerModel(task, env = process.env) {
+function resolveWorkerModel(task, env = process.env, lane = {}) {
   const payload = taskPayload(task);
   const payloadModel = safeText(payload.workerModel, "");
   if (payloadModel) {
@@ -579,7 +588,7 @@ function resolveWorkerModel(task, env = process.env) {
   // If all configured env values are invalid, preserve the existing fallback
   // behavior by passing the first candidate through resolveWorkerModelInputs,
   // which defaults to DEFAULT_WORKER_MODEL for invalid env-only values.
-  const envCandidates = workerModelEnvCandidates(env);
+  const envCandidates = workerModelEnvCandidates(env, lane);
   const envModel = envCandidates.find(isAllowedWorkerModelName) || envCandidates[0] || "";
   return resolveWorkerModelInputs({ envModel });
 }
@@ -603,11 +612,13 @@ function normalizedPatchCommandProfile(env = process.env) {
   if (profile === "openclaw") return "openclaw";
   if (profile === "piri") return "piri";
   if (profile === "danso" || profile === "danso-cli") return "danso";
+  if (profile === "claude-code" || profile === "claude" || profile === "cccb") return "claude-code";
   const image = safeText(env.A2A_DOCKER_RUNNER_IMAGE, "").toLowerCase();
   if (image.includes("codex")) return "codex";
   if (image.includes("piri")) return "piri";
   if (image.includes("danso")) return "danso";
-  return image.includes("hermes") ? "hermes" : "";
+  if (image.includes("hermes")) return "hermes";
+  return /claude|cccb/.test(image) ? "claude-code" : "";
 }
 
 function workerModelProfileError(task, model, support, source = "effective") {
@@ -2854,7 +2865,7 @@ function runDockerRunnerCore(task, env, spend) {
     output.taskId = safeText(task.id, undefined);
 
     // Record effective model/thinking for evidence
-    const { model: effectiveModel, fromPayload: modelFromPayload } = resolveWorkerModel(task, env);
+    const { model: effectiveModel, fromPayload: modelFromPayload } = resolveWorkerModel(task, env, { dockerLane: true });
     const { thinking: effectiveThinking, fromPayload: thinkingFromPayload } = resolveWorkerThinking(task, env);
     output.effectiveModel = effectiveModel;
     output.effectiveThinking = effectiveThinking;
