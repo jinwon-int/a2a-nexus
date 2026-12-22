@@ -1171,6 +1171,103 @@ test("danso patch lane leads worker-model resolution with A2A_DANSO_MODEL (#2315
   assert.equal(__test.workerModelEnvCandidates(withoutProfile).includes("glm-5.3-flash"), false);
 });
 
+test("claude-code patch command profile is recognized from env and runner image (#2677)", () => {
+  for (const profile of ["claude-code", "Claude_Code", "claude", "cccb"]) {
+    assert.equal(__test.normalizedPatchCommandProfile({ A2A_DOCKER_RUNNER_PATCH_COMMAND_PROFILE: profile }), "claude-code", profile);
+  }
+  for (const image of [
+    "a2a-docker-runner-claude:add0a9f-claude-2.1.354-node22.24.0",
+    "a2a-docker-runner-claude-code:0dca088",
+    "registry.example/a2a-docker-runner-cccb:1",
+  ]) {
+    assert.equal(__test.normalizedPatchCommandProfile({ A2A_DOCKER_RUNNER_IMAGE: image }), "claude-code", image);
+  }
+  // An explicit profile still wins over the image family, and other families
+  // whose tag happens to mention claude keep their own mapping.
+  assert.equal(__test.normalizedPatchCommandProfile({
+    A2A_DOCKER_RUNNER_PATCH_COMMAND_PROFILE: "codex",
+    A2A_DOCKER_RUNNER_IMAGE: "a2a-docker-runner-claude:add0a9f",
+  }), "codex");
+  assert.equal(__test.normalizedPatchCommandProfile({ A2A_DOCKER_RUNNER_IMAGE: "a2a-docker-runner-hermes:claude-fix" }), "hermes");
+});
+
+// The env of a worker that moved from Codex to Claude and kept its old key.
+const STALE_CODEX_CLAUDE_ENV = Object.freeze({
+  A2A_DOCKER_RUNNER_PATCH_COMMAND_PROFILE: "claude-code",
+  A2A_ANALYSIS_BRIDGE_ADAPTER: "claude-code",
+  A2A_CODEX_MODEL: "gpt-6.1-sol",
+  A2A_CLAUDE_MODEL: "claude-opus-5-6",
+  A2A_PIRI_MODEL: "zai/glm-5.2",
+});
+
+test("claude-code workers are not shadowed by a stale A2A_CODEX_MODEL (#2677)", () => {
+  const claudeFirst = ["claude-opus-5-6", "gpt-6.1-sol", "zai/glm-5.2"];
+  assert.deepEqual(__test.workerModelEnvCandidates(STALE_CODEX_CLAUDE_ENV), claudeFirst);
+  assert.deepEqual(__test.workerModelEnvCandidates(STALE_CODEX_CLAUDE_ENV, { dockerLane: true }), claudeFirst);
+  assert.equal(__test.resolveWorkerModel(task({}), STALE_CODEX_CLAUDE_ENV).model, "claude-opus-5-6");
+
+  // The container receives runnerTask.workerModel and nothing else, so that
+  // value alone has to survive to the CLI --model argument.
+  const { workerModel } = __test.buildRunnerTask(patchTask(), STALE_CODEX_CLAUDE_ENV);
+  assert.deepEqual(
+    buildClaudeRuntimeArgs({ model: workerModel }, { A2A_CLAUDE_EFFORT: "high" }),
+    ["--model", "claude-opus-5-6", "--effort", "high"],
+  );
+});
+
+test("a Codex analysis lane keeps its model on a worker whose patch lane is claude-code (#2677)", () => {
+  // The codex analysis bridge takes the handler's model over A2A_CODEX_MODEL,
+  // so only the docker lane may switch to the Claude model here.
+  const mixedEnv = { ...STALE_CODEX_CLAUDE_ENV, A2A_ANALYSIS_BRIDGE_ADAPTER: "codex" };
+  assert.equal(__test.resolveWorkerModel(task({}), mixedEnv).model, "gpt-6.1-sol");
+  assert.equal(__test.buildRunnerTask(patchTask(), mixedEnv).workerModel, "claude-opus-5-6");
+
+  // No declared analysis adapter: non-docker lanes keep the historical order.
+  const { A2A_ANALYSIS_BRIDGE_ADAPTER: _ignored, ...undeclaredEnv } = STALE_CODEX_CLAUDE_ENV;
+  assert.equal(__test.resolveWorkerModel(task({}), undeclaredEnv).model, "gpt-6.1-sol");
+  assert.equal(__test.buildRunnerTask(patchTask(), undeclaredEnv).workerModel, "claude-opus-5-6");
+
+  // The codex patch profile is unchanged by a leftover Claude model.
+  const codexEnv = { ...STALE_CODEX_CLAUDE_ENV, A2A_DOCKER_RUNNER_PATCH_COMMAND_PROFILE: "codex" };
+  assert.equal(__test.buildRunnerTask(patchTask(), codexEnv).workerModel, "gpt-6.1-sol");
+
+  // A payload override still wins in every lane.
+  const override = patchTask({ payload: { workerModel: "claude-sonnet-5" } });
+  assert.equal(__test.buildRunnerTask(override, STALE_CODEX_CLAUDE_ENV).workerModel, "claude-sonnet-5");
+});
+
+test("docker patch run hands over and records the Claude model despite a stale A2A_CODEX_MODEL (#2677)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "a2a-claude-model-order-"));
+  const runner = join(dir, "fake-runner.mjs");
+  const captured = join(dir, "worker-model.txt");
+  writeHybridRunnerStub(runner, `
+import { readFileSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(captured)}, JSON.parse(readFileSync(process.argv.at(-1), "utf8")).workerModel);
+process.stdout.write(JSON.stringify({
+  ok: true,
+  status: "pr_opened",
+  prUrl: "https://github.com/jinwon-int/a2a-nexus/pull/9998",
+  branch: "claude-model-order",
+  filesChanged: ["docs/example.md"],
+  tests: ["stub"]
+}) + "\\n");
+`);
+  try {
+    const result = handleTask(patchTask(), {
+      ...STALE_CODEX_CLAUDE_ENV,
+      A2A_ANALYSIS_BRIDGE_ADAPTER: "codex",
+      PATH: process.env.PATH,
+      A2A_EXECUTOR_MODE: "docker",
+      A2A_DOCKER_RUNNER_BIN: runner,
+    });
+    assert.equal(result.error, undefined);
+    assert.equal(readFileSync(captured, "utf8"), "claude-opus-5-6");
+    assert.equal(result.result.output.effectiveModel, "claude-opus-5-6");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("github-propose-patch + allowNoChanges=true sets runnerTask.allowNoChanges", () => {
   const runnerTask = __test.buildRunnerTask(patchTask({
     payload: { allowNoChanges: true },
