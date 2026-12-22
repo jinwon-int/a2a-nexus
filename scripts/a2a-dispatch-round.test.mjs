@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
   runDispatch,
+  runJointDispatch,
+  MAX_JOINT_ROUNDS,
   validateManifest,
   buildCreateTaskBody,
   deriveLaneId,
@@ -1537,5 +1539,182 @@ test('CLI resolves reviewLineageRecord relative to the manifest file (#2358)', (
     assert.deepEqual(outcome.plannedLanes[0].payload.reviewLineage, LINEAGE_BINDING);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ─── #2669 S2: several independent rounds in one run ────────────────────────
+
+function makeJointInput(brokerUrl, n, overrides = {}) {
+  const manifest = {
+    roundId: `joint-r${n}`,
+    subject: `owner/repo#${n}`,
+    brokerUrl,
+    requester: { id: 'libero', role: 'operator' },
+    defaults: { intent: 'analyze', payload: { mode: 'analysis-only' } },
+    lanes: [1, 2].map((i) => ({ target: { id: `worker-${i}`, role: 'analyst' }, message: `Review ${n}/${i}` })),
+    ...overrides,
+  };
+  return { label: `manifest ${n}`, manifest };
+}
+
+const createdReply = (body, { store }) => {
+  store.set(body.id, { id: body.id, status: 'queued' });
+  return { status: 201, json: { task: { id: body.id, status: 'queued' } } };
+};
+
+test('joint run sends every round in order, one POST at a time, and reads back last (#2669)', async () => {
+  const calls = [];
+  const store = new Map();
+  let inFlight = 0;
+  const fetchImpl = async (url, init) => {
+    inFlight += 1;
+    assert.equal(inFlight, 1, 'requests must not overlap');
+    await new Promise((resolve) => { setTimeout(resolve, 1); });
+    inFlight -= 1;
+    const reply = (status, json) => ({ status, headers: new Map(), text: async () => JSON.stringify(json) });
+    if (init.method === 'GET') {
+      const id = decodeURIComponent(url.split('/tasks/')[1]);
+      calls.push(`GET ${id}`);
+      return reply(200, store.get(id));
+    }
+    const body = JSON.parse(init.body);
+    calls.push(`POST ${body.id}`);
+    const { status, json } = createdReply(body, { store });
+    return reply(status, json);
+  };
+  const out = await runJointDispatch([1, 2, 3].map((n) => makeJointInput('http://b', n)), { fetchImpl, secret: SECRET, verify: true });
+
+  assert.equal(out.exitCode, 0, JSON.stringify(out.errors));
+  const ids = [1, 2, 3].flatMap((n) => [`joint-r${n}:1`, `joint-r${n}:2`]);
+  assert.deepEqual(calls, [...ids.map((id) => `POST ${id}`), ...ids.map((id) => `GET ${id}`)]);
+  assert.deepEqual(out.rounds.map((r) => r.outcome.verify.counts), [{ queued: 2 }, { queued: 2 }, { queued: 2 }]);
+  // Parent-round accounting stays per round.
+  assert.ok(out.rounds.every((r) => r.outcome.lanes.every((l) => l.parentRoundId === r.roundId && l.parentRoundTotal === 2)));
+  const instants = new Set(out.rounds.flatMap((r) => r.outcome.lanes.map((l) => l.payload.planDecidedAt)));
+  assert.equal(instants.size, 1, 'all rounds share the planning instant');
+});
+
+test('joint run refuses related or unsafe rounds before any network call (#2669)', async () => {
+  const lineage = { review: { required: true, authorWorkerId: 'author-a' }, reviewLineage: { ...LINEAGE_BINDING } };
+  const lane = (extra) => ({ target: { id: 'worker-1', role: 'analyst' }, message: 'm', ...extra });
+  const cases = [
+    ['same subject, other spelling', { subject: ' Owner/Repo#1 ' }, /subject 'owner\/repo#1' is already used by manifest 1/],
+    ['missing subject', { subject: undefined }, /subject is required/],
+    ['non-string subject', { subject: 7 }, /subject is required/],
+    ['same round id', { roundId: 'joint-r1' }, /roundId 'joint-r1' is already used/],
+    ['same lane id', { lanes: [lane({ id: 'joint-r1:1' })] }, /lane id 'joint-r1:1' is already used/],
+    ['other broker', { brokerUrl: 'http://other' }, /brokerUrl differs from manifest 1/],
+    ['write intent', { lanes: [lane({ intent: 'propose_patch' })] }, /is not read-only analysis/],
+    ['same review lineage', { lanes: [lane({ payload: lineage })] }, /review lineage 'lineage-2358-a' is already used/],
+    ['invalid manifest', { lanes: [lane({ message: '' })] }, /manifest 2: lanes\[0\]\.message is required/],
+  ];
+  for (const [name, overrides, expected] of cases) {
+    let calls = 0;
+    const first = makeJointInput('http://b/', 1);
+    if (name === 'same review lineage') first.manifest.lanes[0].payload = lineage;
+    const out = await runJointDispatch([first, makeJointInput('http://b', 2, overrides)], { fetchImpl: async () => { calls += 1; }, secret: SECRET });
+    assert.equal(out.exitCode, 1, name);
+    assert.ok(out.errors.some((e) => expected.test(e)), `${name}: ${out.errors.join(' | ')}`);
+    assert.deepEqual([calls, out.rounds.length], [0, 0], name);
+  }
+});
+
+test('joint run is bounded and refuses a patch lane even under an analyze intent (#2669)', async () => {
+  const many = Array.from({ length: MAX_JOINT_ROUNDS + 1 }, (_, i) => makeJointInput('http://b', i + 1));
+  let out = await runJointDispatch(many, { dryRun: true });
+  assert.ok(out.errors.some((e) => /at most 10 manifests per run \(got 11\)/.test(e)));
+  assert.equal((await runJointDispatch(many.slice(1), { dryRun: true })).exitCode, 0);
+
+  const patch = makeJointInput('http://b', 2, { ...addPatchReadyWorker(makeGitHubPatchManifest('http://b')), roundId: 'joint-r2', subject: 'owner/repo#2' });
+  patch.manifest.defaults = { ...patch.manifest.defaults, intent: 'analyze' };
+  for (const l of patch.manifest.lanes) delete l.intent;
+  out = await runJointDispatch([makeJointInput('http://b', 1), patch], { dryRun: true });
+  assert.equal(out.exitCode, 1);
+  assert.ok(out.errors.some((e) => /is not read-only analysis/.test(e)), out.errors.join(' | '));
+});
+
+test('joint run: a rejected lane does not hold back the other rounds (#2669)', async () => {
+  const broker = await startMockBroker({
+    post: (body, ctx) => (body.id === 'joint-r1:1' ? { status: 400, json: { error: { code: 'bad_request' } } } : createdReply(body, ctx)),
+  });
+  try {
+    const out = await runJointDispatch([1, 2].map((n) => makeJointInput(broker.url, n)), { fetchImpl: fetch, secret: SECRET });
+    assert.equal(out.exitCode, 1);
+    assert.deepEqual(out.rounds.map((r) => [r.started, r.outcome.ok]), [[true, false], [true, true]]);
+    assert.equal(broker.getPostCalls(), 4);
+  } finally {
+    await broker.close();
+  }
+});
+
+test('joint run stops before the next round on a broker-level failure (#2669)', async () => {
+  for (const status of [401, 403, 429, 500, 503]) {
+    const broker = await startMockBroker({ post: () => ({ status, json: { error: { code: 'x' } } }) });
+    try {
+      const out = await runJointDispatch([1, 2, 3].map((n) => makeJointInput(broker.url, n)), { fetchImpl: fetch, secret: SECRET, verify: true });
+      assert.equal(out.exitCode, 1);
+      assert.deepEqual(out.rounds.map((r) => r.started), [true, false, false], String(status));
+      assert.equal(out.rounds[2].stoppedAfter, 'joint-r1');
+      assert.equal(broker.getPostCalls(), 2, 'only the first round was tried');
+    } finally {
+      await broker.close();
+    }
+  }
+  const offline = await runJointDispatch([1, 2].map((n) => makeJointInput('http://b', n)), { fetchImpl: async () => { throw new Error('offline'); }, secret: SECRET });
+  assert.deepEqual(offline.rounds.map((r) => r.started), [true, false]);
+});
+
+test('joint run can be repeated and needs the secret (#2669)', async () => {
+  const broker = await startMockBroker({
+    post: (body, ctx) => (ctx.store.has(body.id) ? { status: 409, json: { error: { code: 'conflict' } } } : createdReply(body, ctx)),
+  });
+  try {
+    const inputs = () => [1, 2].map((n) => makeJointInput(broker.url, n));
+    assert.equal((await runJointDispatch(inputs(), { fetchImpl: fetch, secret: SECRET })).exitCode, 0);
+    const again = await runJointDispatch(inputs(), { fetchImpl: fetch, secret: SECRET });
+    assert.equal(again.exitCode, 0);
+    assert.ok(again.rounds.every((r) => r.outcome.summary.counts[CLASS_ALREADY_EXISTS] === 2));
+
+    const noSecret = await runJointDispatch(inputs(), { fetchImpl: fetch });
+    assert.deepEqual([noSecret.exitCode, noSecret.errors], [1, ['A2A_EDGE_SECRET is not set; refusing to dispatch']]);
+    assert.equal(broker.getPostCalls(), 8);
+  } finally {
+    await broker.close();
+  }
+});
+
+test('CLI takes several manifests, reports each round, and never prints the secret (#2669)', async () => {
+  const broker = await startBrokerProcess('fail-first');
+  const dir = mkdtempSync(join(tmpdir(), 'a2a-dispatch-joint-'));
+  const args = [1, 2].flatMap((n) => {
+    const file = join(dir, `m${n}.json`);
+    writeFileSync(file, JSON.stringify(makeJointInput(broker.url, n).manifest));
+    return ['--manifest', file];
+  });
+  const run = (...extra) => spawnSync(process.execPath, [SCRIPT, ...args, ...extra], { encoding: 'utf8', env: { ...process.env, A2A_EDGE_SECRET: SECRET } });
+  try {
+    const plan = run('--dry-run', '--json');
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.deepEqual(JSON.parse(plan.stdout).rounds.map((r) => [r.roundId, r.subject, r.plannedLanes.length]), [['joint-r1', 'owner/repo#1', 2], ['joint-r2', 'owner/repo#2', 2]]);
+
+    const failed = run();
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /NOT STARTED: broker-level failure in round joint-r1/);
+    assert.match(failed.stderr, /joint dispatch INCOMPLETE: joint-r1, joint-r2\. Exit 1\./);
+
+    const done = run('--verify');
+    const combined = `${plan.stdout}${failed.stdout}${failed.stderr}${done.stdout}${done.stderr}`;
+    assert.equal(done.status, 0, combined);
+    assert.match(done.stdout, /== round 2\/2: joint-r2 \(owner\/repo#2\)/);
+    assert.match(done.stdout, /joint dispatch complete: 2 round\(s\)\./);
+    assert.ok(!combined.includes(SECRET) && !combined.includes('ALL DISPATCHED'));
+
+    writeFileSync(args[3], '{');
+    const broken = run('--dry-run');
+    assert.equal(broken.status, 1);
+    assert.match(broken.stderr, /cannot read\/parse manifest 2 \(.*m2\.json\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await broker.close();
   }
 });

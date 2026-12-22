@@ -74,6 +74,24 @@ a file, and oversized source files are detached into one file each, which the la
 reads one by one. Sending less source, or splitting it less, is a dispatcher
 choice and is not part of the S1 code change.
 
+## S2 contract
+
+- Independence is declared with a `subject` per manifest. The tool never infers it
+  from ids. It refuses rounds that share a subject, round id, lane id, or review
+  lineage.
+- All manifests are validated before the first task is created.
+- One run talks to one broker, because it holds one edge secret.
+- Only read-only analysis lanes. Patch rounds have side effects on repositories and
+  keep their own run.
+- Tasks are created one at a time, as before. The run stops before the next round
+  on a broker-level failure, so a saturated broker does not receive the rest.
+- The behaviour and output for a single manifest are unchanged.
+
+The replayed 1.7x assumes that the rounds of a batch are ready at the same time.
+In practice a round can wait for an earlier merge or a rebase. The tool removes the
+wait between dispatches, not that dependency, so the gain has to be measured on real
+batches.
+
 ## Non-goals
 
 - Fast mode, model or effort changes. Fast mode is billed separately and needs its

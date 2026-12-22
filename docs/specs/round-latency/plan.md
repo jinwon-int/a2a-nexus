@@ -34,9 +34,20 @@ Activation means a dispatcher sends the field. It needs its own approval.
 
 Record the start and the absolute end time (KST) on the issue when this begins.
 
+## S2 rollout
+
+The dispatcher runs from a checkout, so there is no worker or broker deployment.
+Sessions that prepare review rounds have to collect ready manifests, add `subject`,
+and pass them together. Measure five batches of three or more independent rounds:
+the batch wall-clock must be at least 1.5x shorter than the sum of its rounds, and
+the lane failure rate must not rise. If most rounds are not ready together, stop
+here: S3 would not help either.
+
 ## Rollback
 
-Stop sending `answerStyle`. No stored data, wire field, or environment value has
+S2: pass one manifest per run.
+
+S1: stop sending `answerStyle`. No stored data, wire field, or environment value has
 to be reverted. Reverting the commit also removes the evidence rule, which only
 applies to compact answers.
 
