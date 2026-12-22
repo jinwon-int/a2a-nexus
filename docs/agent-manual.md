@@ -244,6 +244,10 @@ Keep manifests and result files in private state with owner-only permissions;
 redact before publishing evidence. Never put credentials into the manifest,
 command-line arguments, a PR or a pasted shell transcript.
 
+To send several independent analysis rounds that are ready together, repeat
+`--manifest`; see
+[Several independent rounds in one run](a2ad-round-dispatch.md#several-independent-rounds-in-one-run).
+
 `--verify` reads tasks after submission; **it does not wait for completion**.
 Persist the exact task IDs and poll `GET /tasks/:id` with the same edge-secret,
 requester-id and requester-role headers described in the

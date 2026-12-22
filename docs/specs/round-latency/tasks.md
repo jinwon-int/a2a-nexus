@@ -11,7 +11,10 @@
 
 ## S2 joint dispatch
 
-- [ ] Several manifests in one run, same-subject refusal, per-round failure report
+- [x] Several manifests in one run, same-subject refusal, per-round failure report
+- [x] One broker per run, read-only analysis only, stop on broker-level failure
+- [x] Tests against the mock broker; single-manifest behaviour unchanged
+- [ ] Dispatch procedure uses it when several rounds are ready together
 - [ ] Five batches of three or more independent rounds at least 1.5x faster
 
 ## S3 two analysis tasks per worker

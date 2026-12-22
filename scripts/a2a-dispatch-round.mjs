@@ -461,7 +461,8 @@ function validateManifest(manifest, opts = {}) {
   // S1 ceremony-latency instrumentation (#2207): the planning decision instant.
   // Computed once per validation so every lane in the round shares the same
   // timestamp; explicit manifest values below always win over the stamp.
-  const planDecidedAt = new Date().toISOString();
+  // A joint run (#2669) passes one instant for all of its rounds.
+  const planDecidedAt = opts.planDecidedAt ?? new Date().toISOString();
 
   const seenIds = new Set();
   const lanes = [];
@@ -852,6 +853,12 @@ function renderVerifyTable(verify) {
 
 // ─── Core run (testable) ────────────────────────────────────────────────────
 
+function liveDispatchBlocker(fetchImpl, secret) {
+  if (!hasText(secret)) return 'A2A_EDGE_SECRET is not set; refusing to dispatch';
+  if (typeof fetchImpl !== 'function') return 'no fetch implementation available';
+  return null;
+}
+
 /**
  * Run a dispatch round.
  * @param {object} manifest parsed manifest object
@@ -863,8 +870,8 @@ function renderVerifyTable(verify) {
  * @returns {Promise<{ ok, exitCode, mode, errors, lanes, results, summary, verify }>}
  */
 async function runDispatch(manifest, opts = {}) {
-  const { fetchImpl, secret, dryRun = false, verify = false, manifestDir, readFile } = opts;
-  const { errors, lanes } = validateManifest(manifest, { manifestDir, readFile });
+  const { fetchImpl, secret, dryRun = false, verify = false, manifestDir, readFile, planDecidedAt } = opts;
+  const { errors, lanes } = validateManifest(manifest, { manifestDir, readFile, planDecidedAt });
 
   if (errors.length > 0) {
     return { ok: false, exitCode: 1, mode: dryRun ? 'dry-run' : 'dispatch', errors, lanes: [], results: [], summary: null, verify: null };
@@ -898,11 +905,9 @@ async function runDispatch(manifest, opts = {}) {
     };
   }
 
-  if (!hasText(secret)) {
-    return { ok: false, exitCode: 1, mode: 'dispatch', errors: ['A2A_EDGE_SECRET is not set; refusing to dispatch'], lanes: [], results: [], summary: null, verify: null };
-  }
-  if (typeof fetchImpl !== 'function') {
-    return { ok: false, exitCode: 1, mode: 'dispatch', errors: ['no fetch implementation available'], lanes: [], results: [], summary: null, verify: null };
+  const blocked = liveDispatchBlocker(fetchImpl, secret);
+  if (blocked) {
+    return { ok: false, exitCode: 1, mode: 'dispatch', errors: [blocked], lanes: [], results: [], summary: null, verify: null };
   }
 
   // Sequential dispatch — avoid the queue-drain stampede. Worker-readiness
@@ -937,7 +942,134 @@ async function runDispatch(manifest, opts = {}) {
   };
 }
 
+// ─── Joint run: several independent rounds (#2669 S2) ───────────────────────
+
+// Bounds how much one command can queue on a broker.
+const MAX_JOINT_ROUNDS = 10;
+
+function normalizedSubject(value) {
+  return hasText(value) ? value.trim().replace(/\s+/g, ' ').toLowerCase() : '';
+}
+
+/**
+ * Checks that only make sense across rounds. Each round already passed
+ * validateManifest. Independence is declared (`subject`), never guessed from
+ * ids, and anything that proves two rounds related is refused.
+ */
+function jointRunErrors(rounds) {
+  const errors = [];
+  if (rounds.length > MAX_JOINT_ROUNDS) {
+    errors.push(`at most ${MAX_JOINT_ROUNDS} manifests per run (got ${rounds.length})`);
+  }
+  const brokerUrl = normalizedBrokerUrl(rounds[0].manifest.brokerUrl);
+  const owners = new Map();
+  const claim = (label, what, value) => {
+    const key = `${what}\n${value}`;
+    if (owners.has(key)) errors.push(`${label}: ${what} '${value}' is already used by ${owners.get(key)}`);
+    else owners.set(key, label);
+  };
+  for (const { label, manifest, lanes } of rounds) {
+    // One run holds one edge secret. It must never reach a second broker.
+    if (normalizedBrokerUrl(manifest.brokerUrl) !== brokerUrl) {
+      errors.push(`${label}: brokerUrl differs from ${rounds[0].label}; dispatch each broker in its own run`);
+    }
+    const subject = normalizedSubject(manifest.subject);
+    if (subject) claim(label, 'subject', subject);
+    else errors.push(`${label}: subject is required when several manifests are dispatched together (for example "owner/repo#123")`);
+    claim(label, 'roundId', manifest.roundId);
+    for (const lane of lanes) {
+      claim(label, 'lane id', lane.id);
+      const mode = hasText(lane.payload.mode) ? lane.payload.mode.trim() : '';
+      if (lane.intent !== 'analyze' || GITHUB_PATCH_MODES.has(mode)) {
+        errors.push(`${label}: lane '${lane.id}' is not read-only analysis; dispatch its round on its own`);
+      }
+    }
+    const lineageIds = new Set(lanes.map((lane) => lane.payload.reviewLineage?.lineageId).filter(hasText));
+    for (const lineageId of lineageIds) claim(label, 'review lineage', lineageId);
+  }
+  return errors;
+}
+
+/** True when a failure says the broker, not the lane, is the problem. */
+function isBrokerLevelFailure(result) {
+  if (result.classification !== CLASS_FAILED) return false;
+  const { status } = result;
+  return status == null || status === 401 || status === 403 || status === 429 || status >= 500;
+}
+
+/**
+ * Dispatch several independent rounds without waiting for one to finish before
+ * sending the next. Nothing is sent unless every manifest is valid. Tasks are
+ * still created one POST at a time. A lane rejection does not hold back the
+ * other rounds, but a broker-level failure stops the run before the next round.
+ * @param {Array<{label: string, manifest: object, manifestDir?: string}>} inputs
+ */
+async function runJointDispatch(inputs, opts = {}) {
+  const { fetchImpl, secret, dryRun = false, verify = false, readFile } = opts;
+  const mode = dryRun ? 'dry-run' : 'dispatch';
+  const planDecidedAt = new Date().toISOString();
+  const rounds = inputs.map((input) => ({
+    ...input,
+    ...validateManifest(input.manifest, { manifestDir: input.manifestDir, readFile, planDecidedAt }),
+  }));
+  const errors = rounds.flatMap((round) => round.errors.map((error) => `${round.label}: ${error}`));
+  if (errors.length === 0) errors.push(...jointRunErrors(rounds));
+  const blocked = dryRun ? null : liveDispatchBlocker(fetchImpl, secret);
+  if (blocked) errors.push(blocked);
+  if (errors.length > 0) return { ok: false, exitCode: 1, mode, errors, rounds: [] };
+
+  const outcomes = [];
+  let stoppedAfter = null;
+  for (const { manifest, manifestDir } of rounds) {
+    const base = { roundId: manifest.roundId, subject: manifest.subject.trim() };
+    if (stoppedAfter) {
+      outcomes.push({ ...base, started: false, stoppedAfter, outcome: null });
+      continue;
+    }
+    const outcome = await runDispatch(manifest, { fetchImpl, secret, dryRun, manifestDir, readFile, planDecidedAt });
+    outcomes.push({ ...base, started: true, outcome });
+    if (outcome.results.some(isBrokerLevelFailure)) stoppedAfter = manifest.roundId;
+  }
+
+  // Read back only after every round is out, so --verify never delays a send.
+  if (verify && !dryRun) {
+    for (const [index, entry] of outcomes.entries()) {
+      if (!entry.started) continue;
+      const sent = new Set(entry.outcome.results.filter((r) => r.classification !== CLASS_PREFLIGHT_EXCLUDED).map((r) => r.id));
+      const lanes = entry.outcome.lanes.filter((lane) => sent.has(lane.id));
+      entry.outcome.verify = await verifyRound(fetchImpl, rounds[index].manifest, secret, lanes);
+    }
+  }
+
+  const ok = outcomes.every((entry) => entry.started && entry.outcome.ok);
+  return { ok, exitCode: ok ? 0 : 1, mode, errors: [], rounds: outcomes };
+}
+
 // ─── CLI ────────────────────────────────────────────────────────────────────
+
+function printJoint(joint, { json }) {
+  if (json) {
+    const rounds = joint.rounds.map(({ outcome, ...entry }) => ({ ...entry, ...(outcome ? serializeOutcome(outcome) : { ok: false }) }));
+    process.stdout.write(`${JSON.stringify({ ...joint, rounds }, null, 2)}\n`);
+    return;
+  }
+  if (joint.errors.length > 0) {
+    process.stderr.write('joint dispatch validation failed; nothing was sent:\n');
+    for (const error of joint.errors) process.stderr.write(`  - ${error}\n`);
+    return;
+  }
+  joint.rounds.forEach((entry, index) => {
+    process.stdout.write(`\n== round ${index + 1}/${joint.rounds.length}: ${entry.roundId} (${entry.subject})\n\n`);
+    if (entry.started) printHuman(entry.outcome, { json: false });
+    else process.stderr.write(`NOT STARTED: broker-level failure in round ${entry.stoppedAfter}\n`);
+  });
+  if (joint.ok) {
+    process.stdout.write(`\njoint ${joint.mode} complete: ${joint.rounds.length} round(s).\n`);
+    return;
+  }
+  const incomplete = joint.rounds.filter((entry) => !entry.started || !entry.outcome.ok).map((entry) => entry.roundId);
+  process.stderr.write(`\njoint ${joint.mode} INCOMPLETE: ${incomplete.join(', ')}. Exit 1. The same command can be repeated; existing lanes are reported as already-exists.\n`);
+}
 
 function printHuman(outcome, { json }) {
   if (json) {
@@ -1014,7 +1146,7 @@ function serializeOutcome(outcome) {
 
 function usage(exitCode) {
   const out = exitCode === 0 ? process.stdout : process.stderr;
-  out.write(`Usage: npm run dispatch:round -- --manifest <file> [--dry-run] [--verify] [--json]
+  out.write(`Usage: npm run dispatch:round -- --manifest <file> [--manifest <file> ...] [--dry-run] [--verify] [--json]
 
 Read docs/agent-manual.md in this checkout before using A2A Nexus.
 
@@ -1024,6 +1156,7 @@ from A2A_EDGE_SECRET only (never a CLI flag, never logged).
 
 Options:
   --manifest <file>          JSON manifest: { roundId, brokerUrl, requester, defaults?, lanes[] }
+                             Repeat it (up to ${MAX_JOINT_ROUNDS}) to send independent read-only analysis rounds together. Each manifest then needs a unique "subject" and the same brokerUrl; nothing is sent unless all are valid (#2669).
   --worker-readiness <file>  Optional a2a-worker-readiness-preflight JSON result; ok:false rows are preflight-excluded before POST /tasks. github-propose-patch lanes additionally require a canonical implementationCapability profile on the selected row (#1597).
   --dry-run                  Validate the manifest and print the would-create table; no network.
   --verify                   After dispatch, re-fetch each dispatched lane and print a round status table.
@@ -1031,6 +1164,7 @@ Options:
 
 Exit: 0 only when every lane is created / already-exists / accepted-unconfirmed
 or preflight-excluded and the total is fully accounted for; any failed lane exits 1.
+With several manifests, a round that was not started also exits 1.
 `);
 }
 
@@ -1039,7 +1173,7 @@ async function main() {
   try {
     parsed = parseArgs({
       options: {
-        manifest: { type: 'string', short: 'm', default: '' },
+        manifest: { type: 'string', short: 'm', multiple: true, default: [] },
         'worker-readiness': { type: 'string', default: '' },
         'dry-run': { type: 'boolean', default: false },
         verify: { type: 'boolean', default: false },
@@ -1058,39 +1192,48 @@ async function main() {
     usage(0);
     process.exit(0);
   }
-  if (!hasText(values.manifest)) {
+  const files = values.manifest.filter(hasText);
+  if (files.length === 0) {
     process.stderr.write('error: --manifest <file> is required\n');
     usage(1);
     process.exit(1);
   }
 
-  let manifest;
-  try {
-    manifest = JSON.parse(fs.readFileSync(values.manifest, 'utf8'));
-  } catch (error) {
-    process.stderr.write(`error: cannot read/parse manifest: ${error.message}\n`);
-    process.exit(1);
-  }
-  if (hasText(values['worker-readiness'])) {
+  const readJson = (file, what) => {
     try {
-      manifest.workerReadiness = JSON.parse(fs.readFileSync(values['worker-readiness'], 'utf8'));
+      return JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch (error) {
-      process.stderr.write(`error: cannot read/parse --worker-readiness: ${error.message}\n`);
+      process.stderr.write(`error: cannot read/parse ${what}: ${error.message}\n`);
       process.exit(1);
     }
+  };
+  const inputs = files.map((file, index) => {
+    const label = `manifest ${index + 1} (${file})`;
+    return {
+      label,
+      manifest: readJson(file, files.length > 1 ? label : 'manifest'),
+      manifestDir: path.dirname(path.resolve(file)),
+    };
+  });
+  if (hasText(values['worker-readiness'])) {
+    const workerReadiness = readJson(values['worker-readiness'], '--worker-readiness');
+    for (const { manifest } of inputs) manifest.workerReadiness = workerReadiness;
   }
 
-  const dryRun = values['dry-run'];
-  const secret = process.env.A2A_EDGE_SECRET;
-
-  const outcome = await runDispatch(manifest, {
+  const opts = {
     fetchImpl: typeof fetch === 'function' ? fetch : undefined,
-    secret,
-    dryRun,
+    secret: process.env.A2A_EDGE_SECRET,
+    dryRun: values['dry-run'],
     verify: values.verify,
-    manifestDir: path.dirname(path.resolve(values.manifest)),
-  });
+  };
+  if (inputs.length > 1) {
+    const joint = await runJointDispatch(inputs, opts);
+    printJoint(joint, { json: values.json });
+    process.exit(joint.exitCode);
+  }
 
+  const [{ manifest, manifestDir }] = inputs;
+  const outcome = await runDispatch(manifest, { ...opts, manifestDir });
   printHuman(outcome, { json: values.json });
   process.exit(outcome.exitCode);
 }
@@ -1103,6 +1246,8 @@ if (invokedDirectly) {
 
 export {
   runDispatch,
+  runJointDispatch,
+  MAX_JOINT_ROUNDS,
   validateManifest,
   buildCreateTaskBody,
   dispatchLane,

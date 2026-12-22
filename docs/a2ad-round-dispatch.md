@@ -633,6 +633,42 @@ A2A_EDGE_SECRET=... npm run dispatch:round -- --manifest round.json --json
 `--dry-run` validates schema, unique lane ids/orders, and non-empty messages,
 then prints the planned table without any network call.
 
+### Several independent rounds in one run
+
+Repeat `--manifest` to send rounds that are ready at the same time, instead of
+waiting for one round before sending the next (#2669):
+
+```bash
+A2A_EDGE_SECRET=... npm run dispatch:round -- \
+  --manifest pr-101.json --manifest pr-102.json --manifest pr-103.json --verify
+```
+
+This helps only when the rounds really are independent and ready. It does not make
+a round ready, and it does not make workers run more than one task at a time.
+
+Each manifest needs a top-level `subject` that names what the round is about, for
+example `"owner/repo#101"`. It is compared without regard to case or spacing, and
+it is not sent to the broker. The run is refused, with nothing sent, when:
+
+- any manifest is invalid, or `subject` is missing;
+- two manifests share a subject, a round id, a lane id, or a review lineage. A
+  re-review after a fix depends on the earlier round, so send it on its own;
+- the manifests name different brokers. One run holds one edge secret, and it must
+  not reach a second broker;
+- a lane is not read-only analysis (`intent: "analyze"`, not a patch mode);
+- there are more than 10 manifests.
+
+Tasks are still created one `POST` at a time, and quorum and parent-round fields
+stay per round. A lane that the broker rejects does not hold back the other
+rounds. A broker-level failure (no response, `401`, `403`, `429`, or `5xx` without
+a confirmed task) stops the run before the next round, which is then reported as
+not started. Any failed lane or unstarted round exits 1. Repeating the same
+command is safe: existing lanes are reported as `already-exists`.
+
+With `--json`, the output has a `rounds` array. Each entry carries `roundId`,
+`subject`, `started`, and the fields a single run prints. The output for one
+manifest is unchanged.
+
 ## Safety
 
 This command creates broker tasks (the dispatch itself). It never deploys,
