@@ -1600,6 +1600,40 @@ test("PATCH intent timeout kills the whole child process group", () => {
   }
 });
 
+test("PATCH: a timed-out tree that ignores SIGTERM is gone when the bridge exits (#2679)", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-stubborn-tree-"));
+  const fakeClaudePath = join(tempDir, "fake-claude.mjs");
+  const grandchildPidFile = join(tempDir, "grandchild.pid");
+  let leader = 0;
+  try {
+    writeStubClaude(fakeClaudePath, [
+      "import { spawn } from 'node:child_process';",
+      "process.on('SIGTERM', () => {});",
+      "spawn('sh', ['-c', 'trap \"\" TERM; echo $PPID $$ > \"$GRANDCHILD_PID_FILE\"; while :; do sleep 1; done'], { stdio: 'ignore' });",
+      "setInterval(() => {}, 1000);",
+    ]);
+    const result = spawnSync(bridgePath, [
+      "agent", "--local", "--agent", "main",
+      "--session-id", "a2a-patch-stubborn-tree",
+      "--message", patchMessage(),
+      "--model", "claude-code/default", "--thinking", "low", "--timeout", "3", "--json",
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, A2A_CLAUDE_CODE_BIN: fakeClaudePath, GRANDCHILD_PID_FILE: grandchildPidFile },
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /spawn timed out after 3000 ms/);
+    const [group, pid] = readFileSync(grandchildPidFile, "utf8").trim().split(" ").map(Number);
+    leader = group;
+    assert.ok(leader > 0 && pid > 0, "the grandchild must have started");
+    assert.ok(processEndsWithin(pid, 500), `grandchild ${pid} outlived the patch bridge`);
+  } finally {
+    // A failing run must not leave the tree behind on the host.
+    if (leader > 0) try { process.kill(-leader, "SIGKILL"); } catch { /* already gone */ }
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 test("session-scoped workspace uses session-id in patch mode for task isolation", () => {
   const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-session-scope-"));
   const fakeClaudePath = join(tempDir, "fake-claude.mjs");
