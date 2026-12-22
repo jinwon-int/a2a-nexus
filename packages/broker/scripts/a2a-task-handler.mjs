@@ -1863,6 +1863,8 @@ function runOpenClawAnalysisBridgeOnce(task, env = process.env, sessionId) {
     // #2393: bridge harness fingerprint + completion marker, closed field set.
     harness: normalizeAnalysisHarness(response.harness),
     completion: normalizeAnalysisCompletion(response.completion, status),
+    // #2669: set by a bridge that applied the opt-in short answer format.
+    answerStyle: response.answerStyle === "compact" ? "compact" : undefined,
     // #2303 item 5: relay the bridge's content-free prompt/source byte
     // counters into the analysis record so the prompt-view ratio is
     // observable per task, not only in the bridge's own stdout.

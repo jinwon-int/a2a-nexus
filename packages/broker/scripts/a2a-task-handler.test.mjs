@@ -2713,6 +2713,42 @@ test("analysis bridge adapter label falls back to env hints for generic wrapper 
 	assert.equal(telemetry.bridgeAdapter, "claude_code");
 });
 
+test("the applied answer style is relayed as a closed value only (#2669)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "a2a-answer-style-"));
+  try {
+    const relayed = (answerStyle) => {
+      const bin = join(dir, "claude-a2a-analysis-bridge.mjs");
+      const response = { status: "done", summary: "checked", findings: ["f"], risks: [], recommendations: [], evidenceRefs: ["src/a.ts:1"], answerStyle };
+      writeFileSync(bin, `#!/usr/bin/env node
+process.stdout.write(${JSON.stringify(JSON.stringify({ payloads: [{ text: JSON.stringify(response) }] }))} + "\\n");
+`);
+      chmodSync(bin, 0o755);
+      const result = handleTask({
+        id: "task-answer-style",
+        intent: "analyze",
+        assignedWorkerId: "workeralpha",
+        message: "Analyze sourceOnly evidence",
+        payload: { mode: "analysis-only", sourceOnly: true, noLive: true, answerStyle: "compact" },
+      }, {
+        PATH: process.env.PATH,
+        A2A_EXECUTOR_MODE: "builtin",
+        A2A_OPENCLAW_ANALYSIS_ENABLED: "1",
+        A2A_OPENCLAW_ANALYSIS_BIN: bin,
+        A2A_NODE_ID: "workeralpha",
+      });
+      assert.equal(result.error, undefined);
+      return JSON.parse(JSON.stringify(result.result.output));
+    };
+    assert.equal(relayed("compact").answerStyle, "compact");
+    // A bridge without the option reports nothing, so the lane stays default.
+    for (const value of [undefined, "short", true, { style: "compact" }]) {
+      assert.equal(Object.hasOwn(relayed(value), "answerStyle"), false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("Claude bridge env is attributed as claude_code without OpenClaw success labels (#948)", () => {
   const dir = mkdtempSync(join(tmpdir(), "a2a-claude-telemetry-"));
   const bin = join(dir, "claude-a2a-analysis-bridge.mjs");

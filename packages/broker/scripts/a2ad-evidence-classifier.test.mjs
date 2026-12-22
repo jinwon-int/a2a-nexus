@@ -207,6 +207,19 @@ test('record classifier marks empty successful analysis as non-substantive (#983
   assert.equal(item.countsAsWorkerOpinion, false);
 });
 
+test('record classifier needs an evidenceRef only from a compact answer (#2669)', () => {
+  const classify = (output) => classifyEvidenceRecord({
+    workerId: 'workerbeta',
+    status: 'succeeded',
+    output: { analysisStatus: 'done', analysisSummary: 'pass. 3개 항목을 확인했고 결함이 없습니다.', findings: [], risks: [], recommendations: [], verdict: 'pass', ...output },
+  });
+  for (const evidenceRefs of [undefined, [], ['  ']]) {
+    assert.equal(classify({ answerStyle: 'compact', evidenceRefs }).classification, 'empty_substantive_output');
+  }
+  assert.notEqual(classify({ answerStyle: 'compact', evidenceRefs: ['src/a.ts:12'] }).classification, 'empty_substantive_output');
+  assert.notEqual(classify({ evidenceRefs: [] }).classification, 'empty_substantive_output');
+});
+
 test('record classifier exposes provider/model failures as infrastructure evidence (#983 #984)', () => {
   const item = classifyEvidenceRecord({
     workerId: 'mobilealpha',

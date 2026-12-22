@@ -348,6 +348,8 @@ const NORMALIZED_ANALYSIS_KEYS = new Set([
   // `structured` where it could be mistaken for the real marker.
   "harness",
   "completion",
+  // #2669: bridge-stamped like the two above.
+  "answerStyle",
 ]);
 const STRUCTURED_MAX_BYTES = 64 * 1024;
 const STRUCTURED_MAX_DEPTH = 6;
@@ -504,6 +506,27 @@ function applyClaudePromptBudget(prompt, env = process.env) {
   return truncateUtf8ToBytes(`${truncateUtf8ToBytes(prompt, prefixBudget)}${suffix}`, maxPromptBytes);
 }
 
+// #2669 S1: opt-in short answers. Lane time follows the tokens the model
+// writes, and most of those are the delivered answer. The block shortens the
+// answer, never the review: blocking defects and requested keys are exempt,
+// and evidenceRefs stay mandatory because the finalizer gate drops a compact
+// answer that cites none. An over-long answer is still accepted as is.
+const COMPACT_ANSWER_STYLE = "compact";
+const COMPACT_ANSWER_INSTRUCTION = [
+  "Answer style: compact. Perform every check the task asks for; shorten the answer, not the review.",
+  "- Decide the verdict or conclusion first, then write only what a reader needs to act on it.",
+  "- summary: at most 300 characters.",
+  "- findings: only defects and facts that change the conclusion, at most 5 items of 300 characters each. Report every blocking defect even when that exceeds these limits.",
+  "- risks and recommendations: only what findings do not already say; use [] when there is nothing to add.",
+  "- evidenceRefs: always cite the evidence you checked, at least one entry, also when nothing is wrong.",
+  "- Do not restate the task, the source text, or checks that passed.",
+  "These limits do not apply to additional keys the task requests; fill those exactly as specified.",
+].join("\n");
+
+function isCompactAnswerRequested(payload) {
+  return payload?.answerStyle === COMPACT_ANSWER_STYLE;
+}
+
 function buildClaudePrompt({ message, flags, payload, laneSkillHint = null }) {
   const sourceSection = sourcePromptSection(payload);
   return [
@@ -516,6 +539,7 @@ function buildClaudePrompt({ message, flags, payload, laneSkillHint = null }) {
     "Return JSON only, no markdown, with exactly this shape:",
     '{"status":"done|blocked","summary":"...","findings":["..."],"risks":["..."],"recommendations":["..."],"evidenceRefs":["..."],"doneCommentUrl":"optional","blockCommentUrl":"optional","startCommentUrl":"optional"}',
     "If the task instructions above request additional top-level keys (verdict, reviewLineage), include them exactly as specified.",
+    isCompactAnswerRequested(payload) ? COMPACT_ANSWER_INSTRUCTION : "",
     "All human-readable text should be Korean unless quoting code/test output.",
     `Session id: ${safeText(flags["session-id"], "")}`,
     `Requested model: ${safeText(flags.model, "")}`,
@@ -751,6 +775,7 @@ async function main() {
       env: process.env,
     });
     response.completion = analysisCompletionMarker(response.status, response.recoverySource);
+    if (isCompactAnswerRequested(payload)) response.answerStyle = COMPACT_ANSWER_STYLE;
   } catch (error) {
     if (error instanceof AnalysisBridgeFailure) dieStructured(error, process.env);
     die(error.message);

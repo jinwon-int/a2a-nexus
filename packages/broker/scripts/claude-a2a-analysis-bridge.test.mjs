@@ -2113,3 +2113,69 @@ test("a non-array analysis list still fails the Claude bridge's schema check (#2
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+// ─── #2669 opt-in compact answers ───────────────────────────────────────────
+
+function runAnswerStyleBridge(payload, analysis = {}) {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-a2a-answer-style-"));
+  try {
+    const payloadPath = join(tempDir, "payload.json");
+    writeFileSync(payloadPath, JSON.stringify({ mode: "analysis-only", ...payload }));
+    const fakeClaudePath = join(tempDir, "fake-claude.mjs");
+    const argsPath = join(tempDir, "args.json");
+    const answer = { status: "done", summary: "checked", findings: [], risks: [], recommendations: [], evidenceRefs: ["src/a.ts:1"], ...analysis };
+    writeFileSync(fakeClaudePath, [
+      `#!${process.execPath}`,
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync(process.env.CAPTURE_ARGS_PATH, JSON.stringify(process.argv.slice(2)));",
+      `console.log(JSON.stringify({ type: 'result', result: ${JSON.stringify(JSON.stringify(answer))} }));`,
+      "",
+    ].join("\n"));
+    chmodSync(fakeClaudePath, 0o755);
+    const result = spawnSync(process.execPath, [bridgePath, ...bridgeArgs("Review the change.")], {
+      encoding: "utf8",
+      env: { ...process.env, A2A_CLAUDE_CODE_BIN: fakeClaudePath, A2A_ANALYSIS_PAYLOAD_FILE: payloadPath, CAPTURE_ARGS_PATH: argsPath },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const args = JSON.parse(readFileSync(argsPath, "utf8"));
+    return { prompt: args[args.indexOf("-p") + 1], response: JSON.parse(JSON.parse(result.stdout).payloads[0].text) };
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+test("answerStyle compact adds one block before the worker message and is reported (#2669)", () => {
+  const base = runAnswerStyleBridge({});
+  const compact = runAnswerStyleBridge({ answerStyle: "compact" });
+  const start = compact.prompt.indexOf("Answer style: compact.");
+  const end = compact.prompt.indexOf("\n\n", start) + 2;
+  assert.ok(start > 0 && start < compact.prompt.indexOf("Original worker message:"));
+  assert.equal(compact.prompt.slice(0, start) + compact.prompt.slice(end), base.prompt);
+  const block = compact.prompt.slice(start, end);
+  assert.match(block, /shorten the answer, not the review/);
+  assert.match(block, /Report every blocking defect even when that exceeds these limits/);
+  assert.match(block, /at least one entry, also when nothing is wrong/);
+  assert.match(block, /do not apply to additional keys the task requests/);
+  assert.equal(compact.response.answerStyle, "compact");
+});
+
+test("any other answerStyle keeps the default prompt and reports nothing (#2669)", () => {
+  const base = runAnswerStyleBridge({});
+  assert.doesNotMatch(base.prompt, /Answer style/);
+  assert.equal(Object.hasOwn(base.response, "answerStyle"), false);
+  for (const answerStyle of ["", "Compact", "short", true, ["compact"]]) {
+    const run = runAnswerStyleBridge({ answerStyle });
+    assert.equal(run.prompt, base.prompt, JSON.stringify(answerStyle));
+    assert.equal(Object.hasOwn(run.response, "answerStyle"), false);
+  }
+});
+
+test("a compact answer over the limits is kept whole, and the model cannot forge the marker (#2669)", () => {
+  const long = { summary: "가".repeat(900), findings: Array.from({ length: 8 }, (_, i) => `결함 ${i} ${"나".repeat(500)}`) };
+  const compact = runAnswerStyleBridge({ answerStyle: "compact" }, long);
+  assert.equal(compact.response.summary, long.summary);
+  assert.deepEqual(compact.response.findings, long.findings);
+  const forged = runAnswerStyleBridge({}, { answerStyle: "compact" });
+  assert.equal(Object.hasOwn(forged.response, "answerStyle"), false);
+  assert.equal(forged.response.structured, undefined);
+});

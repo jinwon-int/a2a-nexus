@@ -459,6 +459,33 @@ test('claimed/running mobileBeta lane is classified as nonterminal missing evide
   assert.match(t3?.reason ?? '', /claimed|missing evidence/i);
 });
 
+test('a compact pass counts toward quorum only when it cites evidence (#2669)', () => {
+  const verdictFor = (output) => computeVerdict([
+    lane('t1', 'succeeded', { worker: 'workerBeta', top: { output: {
+      analysisStatus: 'done',
+      analysisSummary: 'pass. 3개 항목을 확인했고 차단 결함이 없습니다.',
+      findings: [],
+      risks: [],
+      recommendations: [],
+      verdict: 'pass',
+      ...output,
+    } } }),
+    lane('t2', 'succeeded', { worker: 'workerEpsilon' }),
+    lane('t3', 'succeeded', { worker: 'workerEta' }),
+  ], { round: ROUND, quorum: null, perTarget: null, draft: 'Cites t1, t2 and t3.' });
+
+  assert.equal(verdictFor({ answerStyle: 'compact', evidenceRefs: ['src/a.ts:12'] }).verdict, 'FINAL');
+  for (const evidenceRefs of [undefined, [], ['  ']]) {
+    const result = verdictFor({ answerStyle: 'compact', evidenceRefs });
+    assert.equal(result.verdict, 'BLOCKED');
+    const t1 = result.missingLanes.find((l) => l.taskId === 't1');
+    assert.equal(t1?.evidenceClass, 'empty_substantive_output');
+    assert.equal(t1?.reason, 'compact answer cites no evidenceRefs');
+  }
+  // The default answer style keeps its existing classification.
+  assert.equal(verdictFor({ evidenceRefs: [] }).verdict, 'FINAL');
+});
+
 test('empty analysisStatus=done success is non-substantive (#983)', () => {
   const tasks = [
     lane('t1', 'succeeded', { worker: 'workerBeta', top: { output: {
