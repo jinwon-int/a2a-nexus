@@ -257,6 +257,16 @@ function hasEmptySubstantiveOutput(output) {
   return allArraysEmpty && (!summary || summary === 'analysis complete' || summary === 'analysis-only completed');
 }
 
+// #2669: a compact answer keeps no prose to judge, so a pass without a single
+// cited reference is an unsupported claim. Default-style lanes are unchanged.
+// Shared with packages/broker/scripts/a2ad-evidence-classifier.mjs.
+function isCompactAnswerWithoutEvidence(output) {
+  if (output?.answerStyle !== 'compact') return false;
+  if (String(output.analysisStatus ?? output.status ?? '').trim().toLowerCase() !== 'done') return false;
+  const refs = Array.isArray(output.evidenceRefs) ? output.evidenceRefs : [];
+  return !refs.some((ref) => hasText(nestedText(ref)));
+}
+
 function lowerEvidenceStrings(output) {
   return [
     output.analysisSummary,
@@ -500,6 +510,13 @@ function classifyLaneEvidence(lane) {
       evidenceClass: 'empty_substantive_output',
       countsTowardQuorum: false,
       reason: 'analysisStatus=done with empty findings/recommendations/evidenceRefs is not substantive worker evidence',
+    };
+  }
+  if (statusBucket === 'succeeded' && isCompactAnswerWithoutEvidence(output)) {
+    return {
+      evidenceClass: 'empty_substantive_output',
+      countsTowardQuorum: false,
+      reason: 'compact answer cites no evidenceRefs',
     };
   }
   const readinessOrGeneric = classifyReadinessOrGenericDoneOutput(output);
@@ -1071,6 +1088,7 @@ export {
   laneOutput,
   classifyLaneEvidence,
   bridgeFailureTexts,
+  isCompactAnswerWithoutEvidence,
   BRIDGE_INVALID_JSON_PATTERN,
   EVIDENCE_CONTRACT_PATTERN,
   readTasks,

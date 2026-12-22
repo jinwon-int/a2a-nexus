@@ -14,6 +14,7 @@ import {
   BRIDGE_INVALID_JSON_PATTERN,
   EVIDENCE_CONTRACT_PATTERN,
   bridgeFailureTexts,
+  isCompactAnswerWithoutEvidence,
 } from '../../../scripts/a2ad-finalizer-gate.mjs';
 import { encodeMarkdownCell } from './lib/markdown-cell.mjs';
 
@@ -405,6 +406,17 @@ function classifyEvidenceRecordBase(record, index = 0) {
         'empty_substantive_output',
         'analysisStatus=done with empty findings/recommendations/evidenceRefs is not substantive worker evidence',
         ['empty analysis evidence arrays'],
+      ),
+    };
+  }
+  if ((status === 'succeeded' || status === 'completed') && isCompactAnswerWithoutEvidence(structuredOutput)) {
+    return {
+      workerId,
+      taskId,
+      ...nonSubstantiveClassification(
+        'empty_substantive_output',
+        'compact answer cites no evidenceRefs',
+        ['compact answer without evidenceRefs'],
       ),
     };
   }

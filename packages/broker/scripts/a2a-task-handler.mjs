@@ -18,7 +18,13 @@ import { normalizeAnalysisLists, sourceCarrierStats } from "./lib/source-carrier
 import { payloadWithRetrievalSnapshotSourceCarriers } from "./lib/retrieval-snapshot-carriers.mjs";
 import { normalizeAnalysisExecutionTelemetry, parseExecutionTelemetryLine } from "./lib/analysis-execution-telemetry.mjs";
 import { normalizeIssueLink, normalizePatchTitle } from "./lib/patch-pr-metadata.mjs";
-import { analysisHarnessPreflight } from "./lib/analysis-harness-fingerprint.mjs";
+import {
+  analysisHarnessPreflight,
+  boundedBridgeFailureCount,
+  boundedBridgeFailureString,
+  normalizeAnalysisCompletion,
+  normalizeAnalysisHarness,
+} from "./lib/analysis-harness-fingerprint.mjs";
 import { ENV_WARNING_LINE_RE, normalizePromptViewTelemetry } from "./lib/analysis-source-bundle.mjs";
 import { evaluateDeclaredWriteSetGate } from "../dist/core/dispatch/runtime-safety-gates.js";
 import { runLiveOperationTask } from "./lib/live-operation-adapter.mjs";
@@ -1492,15 +1498,6 @@ const SOURCE_CARRIER_STAT_KEYS = [
   "totalBytes",
 ];
 
-function boundedBridgeFailureString(value, max) {
-  const text = safeText(value, "");
-  return text ? truncateUtf16Safe(text, max) : undefined;
-}
-
-function boundedBridgeFailureCount(value) {
-  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-}
-
 // #2531/#2533 D4: bridges warn about rejected limit env vars before they
 // start work, so those lines used to lead a failure message and push the real
 // cause out of view - and a stderr made only of warnings hid the stdout
@@ -1550,47 +1547,6 @@ function normalizeAnalysisBridgeFailure(detail) {
     : {};
   if (Object.keys(sourceStats).length > 0) normalized.sourceCarrierStats = sourceStats;
   return Object.fromEntries(Object.entries(normalized).filter(([, value]) => value !== undefined));
-}
-
-// #2393 trust boundary for the bridge-stamped harness/completion blocks: same
-// closed, bounded projection as bridgeFailure. `harness: null` (bridges that
-// do not fingerprint yet) is kept as an explicit null.
-const HARNESS_SHA256_RE = /^[0-9a-f]{64}$/;
-const HARNESS_REVISION_RE = /^[0-9a-f]{7,64}$/;
-
-function normalizeAnalysisHarness(value) {
-  if (value === null) return null;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const sha = (field) => (typeof field === "string" && HARNESS_SHA256_RE.test(field) ? field : undefined);
-  const harness = {
-    fingerprintVersion: boundedBridgeFailureString(value.fingerprintVersion, BRIDGE_FAILURE_DETAIL_MAX),
-    bridge: typeof value.bridge === "string" && HARNESS_REVISION_RE.test(value.bridge) ? value.bridge : undefined,
-    bridgeFileSha256: sha(value.bridgeFileSha256),
-    runtime: boundedBridgeFailureString(value.runtime, BRIDGE_FAILURE_DETAIL_MAX),
-    model: boundedBridgeFailureString(value.model, 128),
-    skillsTreeSha256: sha(value.skillsTreeSha256),
-    skillCount: boundedBridgeFailureCount(value.skillCount),
-    // #2426 (fingerprint v2): isolation inputs. `settingSources` may be the
-    // empty string (no sources at all), which is a real value and is kept.
-    settingSources: typeof value.settingSources === "string" ? truncateUtf16Safe(value.settingSources, BRIDGE_FAILURE_DETAIL_MAX) : undefined,
-    strictMcpConfig: typeof value.strictMcpConfig === "boolean" ? value.strictMcpConfig : undefined,
-    laneSkill: boundedBridgeFailureString(value.laneSkill, 32),
-    harnessFingerprint: sha(value.harnessFingerprint),
-  };
-  if (!harness.harnessFingerprint) return undefined;
-  return Object.fromEntries(Object.entries(harness).filter(([, field]) => field !== undefined));
-}
-
-// A marker claiming completion for a non-done analysis is downgraded: only a
-// done lane can be marked, whatever the bridge says.
-function normalizeAnalysisCompletion(value, analysisStatus) {
-  if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.marked !== "boolean") return undefined;
-  const at = boundedBridgeFailureString(value.at, 40);
-  return Object.fromEntries(Object.entries({
-    marked: value.marked && analysisStatus === "done",
-    at: at && Number.isFinite(Date.parse(at)) ? at : undefined,
-    reason: boundedBridgeFailureString(value.reason, BRIDGE_FAILURE_DETAIL_MAX),
-  }).filter(([, field]) => field !== undefined));
 }
 
 // #2209 — opt-in analysis session reuse. Default OFF: every analysis task keeps
@@ -1907,6 +1863,8 @@ function runOpenClawAnalysisBridgeOnce(task, env = process.env, sessionId) {
     // #2393: bridge harness fingerprint + completion marker, closed field set.
     harness: normalizeAnalysisHarness(response.harness),
     completion: normalizeAnalysisCompletion(response.completion, status),
+    // #2669: set by a bridge that applied the opt-in short answer format.
+    answerStyle: response.answerStyle === "compact" ? "compact" : undefined,
     // #2303 item 5: relay the bridge's content-free prompt/source byte
     // counters into the analysis record so the prompt-view ratio is
     // observable per task, not only in the bridge's own stdout.

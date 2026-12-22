@@ -114,6 +114,30 @@ acknowledge terminals, mutate databases, move credentials, commit, or open PRs.
 If the bridge times out, fails, or does not return parseable JSON, the task fails
 closed instead of returning generic acceptance.
 
+### Compact Answers (#2669)
+
+Lane time follows the tokens the model writes, and most of them are the
+delivered answer. `payload.answerStyle: "compact"` asks the Claude analysis
+bridge for a short answer; the review itself is unchanged.
+
+- Off by default. Without the field, or with any other value, the prompt and the
+  result are byte-identical to before. Only the exact string `"compact"` counts.
+- The bridge adds one instruction block: conclusion first, summary up to 300
+  characters, findings limited to defects and facts that change the conclusion
+  (5 items of 300 characters), risks and recommendations only when they add
+  something, and at least one `evidenceRefs` entry even when nothing is wrong.
+- Every blocking defect is reported even beyond those limits. Extra keys the task
+  requests (`verdict`, `keyResults`, ...) are filled as specified.
+- An answer over the limits is accepted whole. It is never cut or failed.
+- The result carries `answerStyle: "compact"` only when the bridge applied it.
+  Other analysis bridges ignore the field, so a missing marker means the default
+  format was used.
+- A compact answer that cites no `evidenceRefs` does not count toward quorum
+  (`empty_substantive_output`).
+
+To roll back, stop sending the field. Rollout rules are in the
+[round-latency spec](../../../docs/specs/round-latency/spec.md).
+
 ### Analysis Session Reuse (#2209)
 
 By default, every analysis bridge invocation runs with a fresh per-task session

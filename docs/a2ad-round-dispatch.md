@@ -239,6 +239,16 @@ bridge payload file instead of expanding the whole source bundle into the prompt
 The handler records `strictJsonInstructionApplied`, `promptPayloadLimit`, and
 `bridgeInputMode: "payload_file"` in result output when this discipline is used.
 
+### Short answers for analysis lanes (opt-in)
+
+`payload.answerStyle: "compact"` on a lane asks for a short answer (#2669). It is
+off by default and is set per lane, so one lane of a round can use it while the
+others keep the default format. A compact lane must cite at least one
+`evidenceRefs` entry, or the finalizer gate excludes it from quorum. See
+[Compact Answers](../packages/broker/docs/a2a-analysis-only-mode.md#compact-answers-2669)
+and the [round-latency spec](specs/round-latency/spec.md) before using it on
+review rounds.
+
 ### GitHub patch lanes are write-capable
 
 `payload.mode: "github-propose-patch"` is a PR/patch execution lane, not a
@@ -760,7 +770,8 @@ the bridge-failure families (`analysis_bridge_invalid_json`, and
 model-written output fields never trigger them, the task intent/message is
 matched only against the gate's patterns, and the `analysis_json_parsed`
 completion marker exempts it as in the gate. A parity test in
-`a2ad-evidence-classifier.test.mjs` feeds the same records to both tools.
+`a2ad-evidence-classifier.test.mjs` feeds the same records to both tools. The
+compact-answer evidence rule (#2669) is imported the same way.
 Other classifier heuristics still differ from the gate: the #982
 explicit-recovery pre-judgment (an output with a summary and string findings
 counts before any text scan), source-projection words matched in the whole

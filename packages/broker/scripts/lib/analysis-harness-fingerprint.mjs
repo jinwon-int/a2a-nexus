@@ -39,6 +39,7 @@ export const LANE_SKILL_STATES = Object.freeze(["materialized", "host", "dropped
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const REVISION_RE = /^[0-9a-f]{7,64}$/;
 const FIELD_MAX = 128;
+const DETAIL_MAX = 64;
 
 function text(value) {
   return value === undefined || value === null ? "" : String(value).trim();
@@ -192,4 +193,53 @@ export function analysisHarnessPreflight({ bridgeFile, env = process.env }) {
     }
   }
   return { ok: failures.length === 0, failures };
+}
+
+// Bounded scalars shared by the handler's bridge-failure record and the
+// harness/completion projection below.
+export function boundedBridgeFailureString(value, max) {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  return trimmed ? truncateUtf16Safe(trimmed, max) : undefined;
+}
+
+export function boundedBridgeFailureCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+// #2393 trust boundary for the bridge-stamped harness/completion blocks: same
+// closed, bounded projection as bridgeFailure. `harness: null` (bridges that
+// do not fingerprint yet) is kept as an explicit null.
+export function normalizeAnalysisHarness(value) {
+  if (value === null) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const sha = (field) => (typeof field === "string" && SHA256_RE.test(field) ? field : undefined);
+  const harness = {
+    fingerprintVersion: boundedBridgeFailureString(value.fingerprintVersion, DETAIL_MAX),
+    bridge: typeof value.bridge === "string" && REVISION_RE.test(value.bridge) ? value.bridge : undefined,
+    bridgeFileSha256: sha(value.bridgeFileSha256),
+    runtime: boundedBridgeFailureString(value.runtime, DETAIL_MAX),
+    model: boundedBridgeFailureString(value.model, 128),
+    skillsTreeSha256: sha(value.skillsTreeSha256),
+    skillCount: boundedBridgeFailureCount(value.skillCount),
+    // #2426 (fingerprint v2): isolation inputs. `settingSources` may be the
+    // empty string (no sources at all), which is a real value and is kept.
+    settingSources: typeof value.settingSources === "string" ? truncateUtf16Safe(value.settingSources, DETAIL_MAX) : undefined,
+    strictMcpConfig: typeof value.strictMcpConfig === "boolean" ? value.strictMcpConfig : undefined,
+    laneSkill: boundedBridgeFailureString(value.laneSkill, 32),
+    harnessFingerprint: sha(value.harnessFingerprint),
+  };
+  if (!harness.harnessFingerprint) return undefined;
+  return Object.fromEntries(Object.entries(harness).filter(([, field]) => field !== undefined));
+}
+
+// A marker claiming completion for a non-done analysis is downgraded: only a
+// done lane can be marked, whatever the bridge says.
+export function normalizeAnalysisCompletion(value, analysisStatus) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.marked !== "boolean") return undefined;
+  const at = boundedBridgeFailureString(value.at, 40);
+  return Object.fromEntries(Object.entries({
+    marked: value.marked && analysisStatus === "done",
+    at: at && Number.isFinite(Date.parse(at)) ? at : undefined,
+    reason: boundedBridgeFailureString(value.reason, DETAIL_MAX),
+  }).filter(([, field]) => field !== undefined));
 }
