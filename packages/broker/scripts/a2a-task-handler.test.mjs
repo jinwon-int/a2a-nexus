@@ -7,6 +7,7 @@ import test from "node:test";
 
 import { __test, handleTask, observeJevForOutcome, validateWorkerModelEnvCandidatesForPatchProfile } from "./a2a-task-handler.mjs";
 import { classifyEvidenceBundle } from "./a2ad-evidence-classifier.mjs";
+import { buildClaudeRuntimeArgs } from "./lib/claude-runtime-flags.mjs";
 // Namespace view so a lib export that does not exist yet fails only the tests that need it.
 import * as sourceBundleModule from "./lib/analysis-source-bundle.mjs";
 import {
@@ -269,6 +270,7 @@ test("unsupported workerModel fails closed before a patch attempt", () => {
     "claude-sonnet-5",
     "claude-opus-5",
     "claude-opus-5-5",
+    "claude-opus-5-6",
     "grok-4.20",
     "minimax-m3",
     "kimi-coding/k3",
@@ -300,6 +302,7 @@ const FLEET_BASELINE_WORKER_MODELS = [
   "claude-sonnet-5",
   "claude-opus-5",
   "claude-opus-5-5",
+  "claude-opus-5-6",
   "grok-4.20",
   "deepseek-v4-pro",
   "deepseek/deepseek-v4-pro",
@@ -356,6 +359,20 @@ test("A2A_CLAUDE_MODEL env selects an allowlisted Claude ccc-node model", () => 
   assert.equal(result.result.output.modelFromPayload, undefined);
 });
 
+test("A2A_CLAUDE_MODEL=claude-opus-5-6 survives to the Claude CLI --model argument (#2667)", () => {
+  const result = handleTask(task(), { A2A_CLAUDE_MODEL: "claude-opus-5-6" });
+
+  assert.equal(result.error, undefined);
+  const { effectiveModel } = result.result.output;
+  assert.equal(effectiveModel, "claude-opus-5-6");
+  // The docker patch lane forwards effectiveModel as the container's only model
+  // value. A silent fallback to a namespaced id would drop --model there.
+  assert.deepEqual(
+    buildClaudeRuntimeArgs({}, { A2A_CLAUDE_MODEL: effectiveModel, A2A_CLAUDE_EFFORT: "high" }),
+    ["--model", "claude-opus-5-6", "--effort", "high"],
+  );
+});
+
 test("worker model policy module exposes auditable allowlist and fallbacks (#799)", () => {
   assert.deepEqual(ALLOWED_WORKER_MODELS, [
     "deepseek/deepseek-v4-flash",
@@ -379,6 +396,7 @@ test("worker model policy module exposes auditable allowlist and fallbacks (#799
     "claude-sonnet-5",
     "claude-opus-5",
     "claude-opus-5-5",
+    "claude-opus-5-6",
     "grok-4.20",
     "minimax-m3",
     "kimi-coding/k3",
