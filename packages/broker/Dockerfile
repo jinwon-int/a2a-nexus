@@ -1,4 +1,4 @@
-FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS deps
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS deps
 WORKDIR /app
 # Workspace-aware install: the broker depends on the in-repo
 # a2a-policy-referee package (#1601 P1), so installs must run at the
@@ -35,7 +35,7 @@ COPY packages/broker/scripts/check-build-revision.mjs packages/broker/scripts/ch
 # tsc -b builds the policy-referee reference first (composite project refs).
 RUN npm run build -w packages/broker
 
-FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS runtime
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 ARG A2A_BROKER_VERSION=0.1.0
 ARG A2A_BROKER_REVISION
 ARG A2A_BROKER_CREATED
