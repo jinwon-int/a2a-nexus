@@ -12,6 +12,7 @@
 // the bridges. redactSecrets is in ./secret-redaction.mjs (#2621 P3).
 
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { redactSecrets } from "./secret-redaction.mjs";
 import { normalizeAnalysisStatus } from "./source-carriers.mjs";
 import { truncateUtf16Safe } from "./utf8-byte-budget.mjs";
@@ -27,12 +28,42 @@ export function killProcessGroup(pid, signal = "SIGKILL") {
   }
 }
 
+// How long a timed-out process group may take to end on SIGTERM.
+const TIMEOUT_TERM_GRACE_MS = 2000;
+const GROUP_POLL_MS = 50;
+
+function processGroupExists(pid) {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM"; // exists, but is not ours to signal
+  }
+}
+
+// SIGTERM the group, wait until it is gone, and SIGKILL whatever is left when
+// the grace ends. An exited member that nobody reaps (a container without an
+// init) still counts as present, which costs the full grace and nothing else.
+async function endProcessGroup(pid) {
+  killProcessGroup(pid, "SIGTERM");
+  const deadline = performance.now() + TIMEOUT_TERM_GRACE_MS;
+  while (processGroupExists(pid)) {
+    if (performance.now() >= deadline) {
+      killProcessGroup(pid, "SIGKILL");
+      return;
+    }
+    await delay(GROUP_POLL_MS);
+  }
+}
+
 // Spawn a child with its own process group (detached) and a hard timeout
-// (#1129). When the timeout fires, the ENTIRE process group gets SIGTERM, and
-// SIGKILL 2 s later. The promise does not wait for either: both bridges exit on
-// the timeout error, so a grandchild that ignores SIGTERM still outlives them
-// (#2679). Returns the same shape as spawnSync: { status, signal, stdout,
-// stderr, error }.
+// (#1129). When the timeout fires, the ENTIRE process group is ended before the
+// promise settles: both bridges exit on the timeout error, so a SIGKILL that is
+// still scheduled then would never be sent, and a grandchild that ignores
+// SIGTERM would outlive them (#2679). That adds at most TIMEOUT_TERM_GRACE_MS;
+// the task handler's watchdog allows the bridge 30 s past its own timeout.
+// Returns the same shape as spawnSync: { status, signal, stdout, stderr,
+// error }.
 export function spawnWithProcessGroupKill(bin, args, opts) {
   const timeoutMs = opts.timeout;
   const { input, ...spawnOpts } = opts;
@@ -87,19 +118,16 @@ export function spawnWithProcessGroupKill(bin, args, opts) {
     child.on("error", (err) => finish(null, null, err));
     child.on("close", (code, sig) => {
       if (timer) { clearTimeout(timer); timer = null; }
-      // Already resolved inside the timeout handler.
+      // The timeout handler settles this one once the group is gone.
       if (killedByTimeout) return;
       resolve({ status: code, signal: sig ?? null, stdout, stderr, error: null });
     });
 
     if (timeoutMs && timeoutMs > 0) {
-      timer = setTimeout(() => {
+      timer = setTimeout(async () => {
         killedByTimeout = true;
-        if (child.pid) {
-          killProcessGroup(child.pid, "SIGTERM");
-          setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2000);
-        }
-        // Don't wait for close; resolve immediately with a synthetic timeout error.
+        if (child.pid) await endProcessGroup(child.pid);
+        // Settle here, not on close: a process outside the group can hold the pipes open.
         finish(null, "SIGKILL", new Error(`spawn timed out after ${timeoutMs} ms`));
       }, timeoutMs);
     }

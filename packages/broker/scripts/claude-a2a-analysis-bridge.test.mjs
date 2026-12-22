@@ -526,6 +526,66 @@ test("timeout kills the whole child process group (grandchildren do not outlive 
   }
 });
 
+// A process tree that ignores SIGTERM: the direct child (which leads the group)
+// and a shell below it. The shell reports "<leader> <itself>".
+const STUBBORN_TREE = [
+  "import { spawn } from 'node:child_process';",
+  "process.on('SIGTERM', () => {});",
+  "spawn('sh', ['-c', 'trap \"\" TERM; echo $PPID $$ > \"$GRANDCHILD_PID_FILE\"; while :; do sleep 1; done'], { stdio: 'ignore' });",
+  "setInterval(() => {}, 1000);",
+];
+
+test("a timed-out tree that ignores SIGTERM is gone when the bridge exits (#2679)", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-a2a-stubborn-tree-"));
+  const fakeClaudePath = join(tempDir, "fake-claude.mjs");
+  const grandchildPidFile = join(tempDir, "grandchild.pid");
+  let leader = 0;
+  try {
+    writeFileSync(fakeClaudePath, ["#!/usr/bin/env node", ...STUBBORN_TREE].join("\n"));
+    chmodSync(fakeClaudePath, 0o755);
+    const result = spawnSync(bridgePath, [
+      "agent", "--local", "--agent", "main",
+      "--session-id", "a2a-stubborn-tree-test",
+      "--message", "Payload JSON:\n" + JSON.stringify({ mode: "analysis-only", noLive: true }),
+      "--model", "claude-code/default", "--thinking", "low", "--timeout", "3", "--json",
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, A2A_CLAUDE_CODE_BIN: fakeClaudePath, GRANDCHILD_PID_FILE: grandchildPidFile },
+    });
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /spawn timed out after 3000 ms/);
+    const [group, pid] = readFileSync(grandchildPidFile, "utf8").trim().split(" ").map(Number);
+    leader = group;
+    assert.ok(leader > 0 && pid > 0, "the grandchild must have started");
+    // SIGKILL is already sent; the kernel only has to finish the exit.
+    assert.ok(processEndsWithin(pid, 500), `grandchild ${pid} outlived the bridge`);
+  } finally {
+    // A failing run must not leave the tree behind on the host.
+    if (leader > 0) try { process.kill(-leader, "SIGKILL"); } catch { /* already gone */ }
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("spawnWithProcessGroupKill waits for the group only as long as it needs to (#2679)", async () => {
+  const { spawnWithProcessGroupKill } = await import("./lib/claude-bridge-core.mjs");
+  const graceMs = 2000;
+  const timed = async (script) => {
+    const started = performance.now();
+    const child = await spawnWithProcessGroupKill("sh", ["-c", script], { env: process.env, timeout: 300 });
+    assert.match(child.error.message, /spawn timed out after 300 ms/);
+    assert.deepEqual([child.status, child.signal], [null, "SIGKILL"]);
+    return { ms: performance.now() - started, pid: Number(child.stdout.trim()) };
+  };
+
+  const obedient = await timed("echo $$; exec sleep 60");
+  assert.ok(obedient.ms < graceMs, `ended on SIGTERM but took ${Math.round(obedient.ms)} ms`);
+
+  const stubborn = await timed("trap '' TERM; echo $$; while :; do sleep 1; done");
+  assert.ok(stubborn.ms >= 300 + graceMs, `no grace: ${Math.round(stubborn.ms)} ms`);
+  assert.ok(processEndsWithin(stubborn.pid, 500), "the group was not killed before the promise settled");
+});
+
 test("session-scoped workspace uses session-id to isolate task sessions", () => {
   const tempDir = mkdtempSync(join(tmpdir(), "claude-a2a-session-scope-"));
   const fakeClaudePath = join(tempDir, "fake-claude.mjs");
