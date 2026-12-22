@@ -13,8 +13,8 @@ Spec: [spec.md](spec.md) · Tasks: [tasks.md](tasks.md)
    1, maximum 2. The heartbeat gains `activeTaskIds` next to `activeTaskId`. The
    worker enables it only when the broker announces support. Patch work always
    runs alone.
-4. **S4 one command.** `--wait` on the dispatcher: wait on task events, fall back
-   to polling, store results, run the gate, print the stage table.
+4. **S4 one command.** `--wait` on the dispatcher: poll until the round is settled,
+   store results, check gate readiness, print the stage table.
 
 S1 does not depend on the others. S3 follows S2, because it has almost no effect
 while rounds are sent one by one.
@@ -43,7 +43,16 @@ the batch wall-clock must be at least 1.5x shorter than the sum of its rounds, a
 the lane failure rate must not rise. If most rounds are not ready together, stop
 here: S3 would not help either.
 
+## S4 rollout
+
+The dispatcher runs from a checkout, so nothing is deployed. Collect the stage tables
+of at least 20 real rounds. If `before send` dominates the long waits, the fix is in
+approvals and hand-offs, not in the broker or the workers. If `queue` does, look at
+worker availability first and at S3 second.
+
 ## Rollback
+
+S4: leave out `--wait`.
 
 S2: pass one manifest per run.
 

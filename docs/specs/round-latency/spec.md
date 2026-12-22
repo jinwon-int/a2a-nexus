@@ -92,6 +92,21 @@ In practice a round can wait for an earlier merge or a rebase. The tool removes 
 wait between dispatches, not that dependency, so the gain has to be measured on real
 batches.
 
+## S4 contract
+
+- `--wait` is opt-in. Without it, behaviour and output are unchanged.
+- Waiting is read-only. It never cancels, retries, or acknowledges a task.
+- **Polling, not the event stream.** A 5-second poll notices a finished lane 2.5
+  seconds late on average. The target is 30 seconds, so a stream with a polling
+  fallback would add code without a visible gain.
+- The report separates the wait before the task exists (`before send`) from the wait
+  in the worker's queue. This answers the open question about the 700-second p90.
+- The tool reports readiness, never a verdict. It asks the finalizer gate with every
+  lane cited, so only the draft is missing. A person or the finalizer writes the
+  draft, and the gate decides.
+- The stage report carries no prompts or results. Full task records are written only
+  on request, readable by the owner only.
+
 ## Non-goals
 
 - Fast mode, model or effort changes. Fast mode is billed separately and needs its
