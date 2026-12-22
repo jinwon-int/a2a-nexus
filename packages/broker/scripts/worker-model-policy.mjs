@@ -35,6 +35,11 @@ export const ALLOWED_WORKER_MODELS = Object.freeze([
   // Same silent-fallback hazard as claude-opus-5 above: without this entry the
   // handler resolves DEFAULT_WORKER_MODEL and telemetry misreports the lane.
   "claude-opus-5-5",
+  // Claude Opus 5.6 claude-code worker lane (operator rollout 2026-12-22, #2667).
+  // Unlisted, the handler hands openai-codex/gpt-5.6-sol to the docker patch
+  // lane, whose Claude bridge drops namespaced ids: the CLI then runs without
+  // --model, on its own default.
+  "claude-opus-5-6",
   "grok-4.20",
   // M3 fleet workers run minimax-m3 via the custom:minimax provider (#673).
   "minimax-m3",
