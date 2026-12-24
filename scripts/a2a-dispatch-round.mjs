@@ -34,6 +34,7 @@ import { parseArgs } from 'node:util';
 import { A2A_REQUESTER_ROLES } from '../packages/broker/src/core/transport/requester-role-contract.mjs';
 import { validateRetrievalManifestBlock } from '../packages/broker/src/retrieval/web-retrieval-contract.mjs';
 import { laneBinding } from './lib/review-lineage-client.mjs';
+import { roundReadiness, stageRow, waitForLanes } from './lib/round-wait.mjs';
 
 // ─── Classifications ────────────────────────────────────────────────────────
 
@@ -1045,14 +1046,89 @@ async function runJointDispatch(inputs, opts = {}) {
   return { ok, exitCode: ok ? 0 : 1, mode, errors: [], rounds: outcomes };
 }
 
+// ─── Wait for completion (#2669 S4) ─────────────────────────────────────────
+
+const DEFAULT_WAIT_MINUTES = 60;
+const MAX_WAIT_MINUTES = 360;
+
+/** When the round was ready to send: a stated planning instant, else the manifest's last write. */
+function preparedAtOf({ manifest, writtenAtMs }) {
+  const stated = Date.parse(manifest.defaults?.payload?.planDecidedAt ?? '');
+  return Number.isFinite(stated) ? stated : writtenAtMs ?? null;
+}
+
+function writePrivateJson(dir, name, value) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, name);
+  // Task records hold prompts and results: owner-only, also when overwriting.
+  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+  return file;
+}
+
+/**
+ * Wait for every dispatched lane of the given rounds, then report stage times
+ * and whether each round is ready for a finalizer draft. Read-only.
+ * @param {Array<{manifest: object, outcome: object, writtenAtMs?: number}>} rounds
+ */
+async function waitForRounds(rounds, opts) {
+  const { fetchImpl, secret, timeoutMs, tasksDir, ...waitOpts } = opts;
+  const lanes = rounds.flatMap((round) => {
+    const excluded = new Set(round.outcome.results.filter((r) => r.classification === CLASS_PREFLIGHT_EXCLUDED).map((r) => r.id));
+    return round.outcome.lanes.filter((lane) => !excluded.has(lane.id)).map((lane) => ({
+      id: lane.id,
+      target: lane.target.id,
+      round,
+      read: () => fetchTask(fetchImpl, round.manifest, secret, lane.id),
+    }));
+  });
+  const { startedAt, states } = await waitForLanes(lanes, { ...waitOpts, timeoutMs });
+  const reports = rounds.map((round) => {
+    const own = states.filter((state) => state.lane.round === round);
+    const tasks = own.map((state) => state.task).filter(Boolean);
+    const report = {
+      roundId: round.manifest.roundId,
+      settled: own.every((state) => state.outcome === 'settled'),
+      ...roundReadiness(tasks),
+      lanes: own.map((state) => stageRow(state, { preparedAt: preparedAtOf(round), startedAt })),
+    };
+    if (tasksDir) report.tasksFile = writePrivateJson(tasksDir, `${encodeURIComponent(report.roundId)}.tasks.json`, tasks);
+    return report;
+  });
+  return { ready: reports.every((report) => report.settled && report.ready), rounds: reports };
+}
+
+function printWait(wait) {
+  const seconds = (ms) => (ms == null ? '-' : (ms / 1000).toFixed(1));
+  for (const round of wait.rounds) {
+    process.stdout.write(`\n== finished: ${round.roundId}. Seconds per stage\n\n${renderTable(round.lanes, [
+      { header: 'lane id', get: (r) => r.id },
+      { header: 'target', get: (r) => r.target },
+      { header: 'status', get: (r) => (r.outcome === 'settled' ? r.status : `${r.status} (${r.outcome})`) },
+      { header: 'before send', get: (r) => seconds(r.beforeSendMs) },
+      { header: 'queue', get: (r) => seconds(r.queueMs) },
+      { header: 'work', get: (r) => seconds(r.workMs) },
+      { header: 'model', get: (r) => seconds(r.modelMs) },
+      { header: 'detect', get: (r) => seconds(r.detectMs) },
+    ])}\n\n`);
+    if (round.settled && round.ready) {
+      process.stdout.write(`ready for a finalizer draft: ${round.succeeded}/${round.required} lanes count. This is not a verdict.\n`);
+      if (round.tasksFile) process.stdout.write(`next: node scripts/a2ad-finalizer-gate.mjs --tasks ${round.tasksFile} --round ${round.roundId} --draft <draft.md>\n`);
+      continue;
+    }
+    process.stderr.write(`NOT READY: ${round.succeeded}/${round.required} lanes count.\n`);
+    for (const lane of round.missing) process.stderr.write(`  ${lane.taskId}: ${lane.status} ${lane.evidenceClass}${lane.reason ? ` - ${lane.reason}` : ''}\n`);
+  }
+}
+
 // ─── CLI ────────────────────────────────────────────────────────────────────
 
-function printJoint(joint, { json }) {
-  if (json) {
-    const rounds = joint.rounds.map(({ outcome, ...entry }) => ({ ...entry, ...(outcome ? serializeOutcome(outcome) : { ok: false }) }));
-    process.stdout.write(`${JSON.stringify({ ...joint, rounds }, null, 2)}\n`);
-    return;
-  }
+function serializeJoint(joint) {
+  const rounds = joint.rounds.map(({ outcome, ...entry }) => ({ ...entry, ...(outcome ? serializeOutcome(outcome) : { ok: false }) }));
+  return { ...joint, rounds };
+}
+
+function printJoint(joint) {
   if (joint.errors.length > 0) {
     process.stderr.write('joint dispatch validation failed; nothing was sent:\n');
     for (const error of joint.errors) process.stderr.write(`  - ${error}\n`);
@@ -1060,7 +1136,7 @@ function printJoint(joint, { json }) {
   }
   joint.rounds.forEach((entry, index) => {
     process.stdout.write(`\n== round ${index + 1}/${joint.rounds.length}: ${entry.roundId} (${entry.subject})\n\n`);
-    if (entry.started) printHuman(entry.outcome, { json: false });
+    if (entry.started) printHuman(entry.outcome);
     else process.stderr.write(`NOT STARTED: broker-level failure in round ${entry.stoppedAfter}\n`);
   });
   if (joint.ok) {
@@ -1071,13 +1147,7 @@ function printJoint(joint, { json }) {
   process.stderr.write(`\njoint ${joint.mode} INCOMPLETE: ${incomplete.join(', ')}. Exit 1. The same command can be repeated; existing lanes are reported as already-exists.\n`);
 }
 
-function printHuman(outcome, { json }) {
-  if (json) {
-    // Strip nothing secret here — results/verify never contain the secret.
-    process.stdout.write(`${JSON.stringify(serializeOutcome(outcome), null, 2)}\n`);
-    return;
-  }
-
+function printHuman(outcome) {
   if (outcome.errors.length > 0) {
     process.stderr.write('manifest validation failed:\n');
     for (const e of outcome.errors) process.stderr.write(`  - ${e}\n`);
@@ -1131,6 +1201,7 @@ function printHuman(outcome, { json }) {
   }
 }
 
+// Strip nothing secret here — results/verify never contain the secret.
 function serializeOutcome(outcome) {
   return {
     ok: outcome.ok,
@@ -1160,11 +1231,15 @@ Options:
   --worker-readiness <file>  Optional a2a-worker-readiness-preflight JSON result; ok:false rows are preflight-excluded before POST /tasks. github-propose-patch lanes additionally require a canonical implementationCapability profile on the selected row (#1597).
   --dry-run                  Validate the manifest and print the would-create table; no network.
   --verify                   After dispatch, re-fetch each dispatched lane and print a round status table.
+  --wait                     After a complete dispatch, poll until every lane is settled, then print the seconds spent per stage and whether the round is ready for a finalizer draft. Read-only (#2669).
+  --wait-timeout-min <n>     Give up waiting after n minutes (1-${MAX_WAIT_MINUTES}, default ${DEFAULT_WAIT_MINUTES}).
+  --tasks-dir <dir>          With --wait: save each round's task records there (owner-only) for a2ad-finalizer-gate.mjs. They contain prompts and results.
   --json                     Emit machine-readable JSON instead of tables.
 
 Exit: 0 only when every lane is created / already-exists / accepted-unconfirmed
 or preflight-excluded and the total is fully accounted for; any failed lane exits 1.
-With several manifests, a round that was not started also exits 1.
+With several manifests, a round that was not started also exits 1. With --wait,
+exit 0 also needs every round to be ready for a finalizer draft.
 `);
 }
 
@@ -1177,6 +1252,9 @@ async function main() {
         'worker-readiness': { type: 'string', default: '' },
         'dry-run': { type: 'boolean', default: false },
         verify: { type: 'boolean', default: false },
+        wait: { type: 'boolean', default: false },
+        'wait-timeout-min': { type: 'string', default: String(DEFAULT_WAIT_MINUTES) },
+        'tasks-dir': { type: 'string', default: '' },
         json: { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
       },
@@ -1199,6 +1277,16 @@ async function main() {
     process.exit(1);
   }
 
+  const waitMinutes = Number(values['wait-timeout-min']);
+  if (!Number.isInteger(waitMinutes) || waitMinutes < 1 || waitMinutes > MAX_WAIT_MINUTES) {
+    process.stderr.write(`error: --wait-timeout-min must be a whole number from 1 to ${MAX_WAIT_MINUTES}\n`);
+    process.exit(1);
+  }
+  if (hasText(values['tasks-dir']) && !values.wait) {
+    process.stderr.write('error: --tasks-dir needs --wait\n');
+    process.exit(1);
+  }
+
   const readJson = (file, what) => {
     try {
       return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -1213,6 +1301,7 @@ async function main() {
       label,
       manifest: readJson(file, files.length > 1 ? label : 'manifest'),
       manifestDir: path.dirname(path.resolve(file)),
+      writtenAtMs: fs.statSync(file).mtimeMs,
     };
   });
   if (hasText(values['worker-readiness'])) {
@@ -1226,16 +1315,33 @@ async function main() {
     dryRun: values['dry-run'],
     verify: values.verify,
   };
-  if (inputs.length > 1) {
-    const joint = await runJointDispatch(inputs, opts);
-    printJoint(joint, { json: values.json });
-    process.exit(joint.exitCode);
+  const joint = inputs.length > 1;
+  const outcome = joint
+    ? await runJointDispatch(inputs, opts)
+    : await runDispatch(inputs[0].manifest, { ...opts, manifestDir: inputs[0].manifestDir });
+  if (!values.json) (joint ? printJoint : printHuman)(outcome);
+
+  let wait = null;
+  if (values.wait && !opts.dryRun) {
+    if (outcome.ok) {
+      const rounds = inputs.map((input, index) => ({ ...input, outcome: joint ? outcome.rounds[index].outcome : outcome }));
+      wait = await waitForRounds(rounds, {
+        ...opts,
+        timeoutMs: waitMinutes * 60_000,
+        tasksDir: values['tasks-dir'],
+        onStatus: (lane, status, elapsedMs) => process.stderr.write(`[wait ${Math.round(elapsedMs / 1000)}s] ${lane.id} ${status}\n`),
+      });
+      if (!values.json) printWait(wait);
+    } else {
+      process.stderr.write('not waiting: the dispatch is incomplete\n');
+    }
   }
 
-  const [{ manifest, manifestDir }] = inputs;
-  const outcome = await runDispatch(manifest, { ...opts, manifestDir });
-  printHuman(outcome, { json: values.json });
-  process.exit(outcome.exitCode);
+  if (values.json) {
+    const result = joint ? serializeJoint(outcome) : serializeOutcome(outcome);
+    process.stdout.write(`${JSON.stringify(wait ? { ...result, wait } : result, null, 2)}\n`);
+  }
+  process.exit(wait && !wait.ready ? 1 : outcome.exitCode);
 }
 
 const invokedDirectly = process.argv[1]
@@ -1248,6 +1354,7 @@ export {
   runDispatch,
   runJointDispatch,
   MAX_JOINT_ROUNDS,
+  waitForRounds,
   validateManifest,
   buildCreateTaskBody,
   dispatchLane,

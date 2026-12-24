@@ -1686,14 +1686,12 @@ export function buildDansoPatchCommandScript(env: NodeJS.ProcessEnv): string {
 }
 
 export const CLAUDE_TURN_BUDGET_DEFAULTS = {
-  analysis: 80,
   agenticPatch: 80,
   deterministicSingleShot: 6,
   fanoutPatch: 40,
 } as const;
 const CLAUDE_FANOUT_MAX_TURNS_HARD_CAP = 200;
 const CLAUDE_TURN_BUDGET_ENV_KEYS = [
-  "A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS",
   "A2A_CLAUDE_CODE_MAX_TURNS",
   "A2A_CLAUDE_CODE_DETERMINISTIC_MAX_TURNS",
   "A2A_CLAUDE_CODE_PATCH_MAX_TURNS",
@@ -1761,11 +1759,6 @@ export function projectClaudeCodeTurnBudgets(env: NodeJS.ProcessEnv): RunnerClau
       "canonical_bridge_default",
       "fanout_hard_cap",
     ],
-    analysis: projectedClaudeTurnBudget(
-      env,
-      ["A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS", "A2A_CLAUDE_CODE_MAX_TURNS"],
-      CLAUDE_TURN_BUDGET_DEFAULTS.analysis,
-    ),
     agenticPatch: projectedClaudeTurnBudget(
       env,
       ["A2A_CLAUDE_CODE_MAX_TURNS"],

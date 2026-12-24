@@ -44,9 +44,21 @@ function patchMessage() {
   ].join("\n\n");
 }
 
-// A message that triggers ANALYSIS intent (no patch markers) — same shape as the analysis bridge tests.
+// A message without patch intent (no patch markers) — same shape as the analysis bridge tests.
 function analysisMessage() {
   return "Payload JSON:\n" + JSON.stringify({ mode: "analysis-only", noLive: true, sourceOnly: true });
+}
+
+// True once `pid` is gone or only a zombie. (An assert.fail inside the try that
+// expects process.kill to throw is swallowed, so these tests must not do that.)
+function processEndsWithin(pid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+    if (!state || state.startsWith("Z")) return true;
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
 }
 
 function writeStubClaude(path, bodyLines) {
@@ -85,28 +97,11 @@ test("Claude turn budgets resolve by distinct mode with agentic default=80 and b
     effectiveMaxTurns: 80,
     source: "canonical_default",
   });
-  assert.deepEqual(resolveClaudeTurnBudget("analysis", {}), {
-    mode: "analysis",
-    effectiveMaxTurns: 80,
-    source: "canonical_default",
-  });
-  assert.deepEqual(resolveClaudeTurnBudget("analysis", {
-    A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS: "12",
-    A2A_CLAUDE_CODE_MAX_TURNS: "99",
-  }), {
-    mode: "analysis",
-    effectiveMaxTurns: 12,
-    source: "explicit_override",
-    overrideKey: "A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS",
-  });
-  assert.deepEqual(resolveClaudeTurnBudget("analysis", {
-    A2A_CLAUDE_CODE_MAX_TURNS: "13",
-  }), {
-    mode: "analysis",
-    effectiveMaxTurns: 13,
-    source: "explicit_override",
-    overrideKey: "A2A_CLAUDE_CODE_MAX_TURNS",
-  });
+  // #2621 P6: this bridge has no analysis mode, so there is no budget for one.
+  assert.throws(
+    () => resolveClaudeTurnBudget("analysis", { A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS: "12" }),
+    /unsupported Claude turn-budget mode: analysis/,
+  );
   assert.deepEqual(resolveClaudeTurnBudget("deterministic-single-shot", {}), {
     mode: "deterministic-single-shot",
     effectiveMaxTurns: 6,
@@ -431,68 +426,111 @@ test("PATCH intent + bootstrap-leak file reported as changed -> bridge exits non
   }
 });
 
-test("ANALYSIS intent -> bridge behaves like the analysis bridge (no regression)", () => {
-  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-analysis-"));
+test("a message without patch intent and an analysis call fail with patch_bridge_wrong_intent, claude never runs (#2621 P6)", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-wrong-intent-"));
   const fakeClaudePath = join(tempDir, "fake-claude.mjs");
-  const promptPath = join(tempDir, "claude-prompt.txt");
-  const argsPath = join(tempDir, "claude-args.json");
+  const calledPath = join(tempDir, "called");
+  const messageFile = join(tempDir, "assignment.md");
   try {
+    // An answer the former analysis mode accepted: only the intent check can stop this run.
     writeStubClaude(fakeClaudePath, [
       "import { writeFileSync } from 'node:fs';",
-      "const args = process.argv.slice(2);",
-      "writeFileSync(process.env.CAPTURE_ARGS_PATH, JSON.stringify(args));",
-      "const prompt = args[args.indexOf('-p') + 1];",
-      "writeFileSync(process.env.CAPTURE_PROMPT_PATH, prompt);",
-      "if (!prompt.includes('Do not modify files')) throw new Error('read-only instruction missing');",
-      "if (!prompt.includes('Return JSON only')) throw new Error('strict JSON instruction missing');",
-      "const analysis = {",
-      "  status: 'done',",
-      "  summary: 'analysis complete via patch bridge analysis mode',",
-      "  findings: ['received task prompt'],",
-      "  risks: [],",
-      "  recommendations: ['keep contract'],",
-      "  evidenceRefs: ['embedded:analysis-mode-test']",
-      "};",
+      "writeFileSync(process.env.CALLED_PATH, '1');",
+      "const analysis = { status: 'done', summary: 's', findings: ['f'], risks: [], recommendations: [], evidenceRefs: ['embedded:x'] };",
       "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(analysis) }));",
     ]);
-    const result = spawnSync(bridgePath, bridgeArgs(analysisMessage()), {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        A2A_CLAUDE_MODEL: "",
-        A2A_CLAUDE_EFFORT: "",
-        A2A_CLAUDE_CODE_BIN: fakeClaudePath,
-        CAPTURE_ARGS_PATH: argsPath,
-        CAPTURE_PROMPT_PATH: promptPath,
-      },
-    });
-
-    assert.equal(result.status, 0, result.stderr);
-    const envelope = JSON.parse(result.stdout);
-    const payload = JSON.parse(envelope.payloads[0]?.text);
-    assert.equal(payload.status, "done");
-    assert.equal(payload.bridgeContractVersion, "claude-a2a-patch.v1");
-    assert.equal(payload.bridgeAdapter, "claude_code");
-    assert.equal(payload.requestedModel, "claude-code/default");
-    assert.equal(payload.requestedThinking, "low");
-    assert.equal(payload.actualRuntimeModel, undefined);
-    assert.equal(payload.modelInheritanceMode, "metadata_only");
-    assert.equal(payload.claudeModelArgumentApplied, false);
-    assert.match(payload.modelInheritanceNote, /actual runtime model is unknown/);
-    assert.equal(payload.summary, "analysis complete via patch bridge analysis mode");
-    assert.deepEqual(payload.evidenceRefs, ["embedded:analysis-mode-test"]);
-    const args = JSON.parse(readFileSync(argsPath, "utf8"));
-    assert.equal(args[args.indexOf("--allowedTools") + 1], "Read Glob Grep");
-    assert.equal(args[args.indexOf("--disallowedTools") + 1], "Bash Edit Write NotebookEdit WebFetch WebSearch");
-    // #2425: analysis mode runs in a bridge-owned temp dir — same isolation as the analysis bridge (#2422).
-    assert.deepEqual(settingSourcesOf(args), { count: 1, value: "project" });
-    assert.equal(args.filter((value) => value === "--strict-mcp-config").length, 1);
-    // analysis mode must NOT inject the patch preamble
-    assert.match(readFileSync(promptPath, "utf8"), /Claude Code CLI-backed A2A analysis bridge/);
-    assert.doesNotMatch(readFileSync(promptPath, "utf8"), /GitHub PATCH bridge/);
+    writeFileSync(messageFile, analysisMessage());
+    for (const [args, callEnv] of [
+      [bridgeArgs(analysisMessage()), {}],
+      [bridgeArgsWithMessageFile(messageFile), {}],
+      // The handler sets the payload file for analysis calls only; their text can quote a PR.
+      [bridgeArgs(patchMessage()), { A2A_ANALYSIS_PAYLOAD_FILE: join(tempDir, "payload.json") }],
+    ]) {
+      const result = spawnSync(bridgePath, args, {
+        encoding: "utf8",
+        env: { ...process.env, A2A_CLAUDE_CODE_BIN: fakeClaudePath, CALLED_PATH: calledPath, ...callEnv },
+      });
+      assert.equal(result.status, 2, result.stderr);
+      assert.equal(result.stdout, "", "no envelope: the task must not look answered");
+      const [line, ...rest] = result.stderr.trim().split("\n");
+      assert.deepEqual(rest, []);
+      assert.ok(line.startsWith("A2A_BRIDGE_ERROR="), line);
+      assert.deepEqual(JSON.parse(line.slice("A2A_BRIDGE_ERROR=".length)), {
+        code: "patch_bridge_wrong_intent",
+        message: "claude-a2a-patch-bridge is patch-only; use claude-a2a-analysis-bridge.mjs for analysis",
+        bridgeAdapter: "claude_code",
+        bridgeContractVersion: "claude-a2a-patch.v1",
+      });
+      assert.equal(existsSync(calledPath), false, "claude must not run");
+    }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test("patch results: tests and risks keep odd items as text, filesChanged keeps only paths, all recorded (#2621 P6)", () => {
+  const evidence = { status: "pr_opened", summary: "s", prUrl: "https://github.com/jinwon-int/example/pull/1" };
+  const odd = __test.normalizePatchResponse({
+    ...evidence,
+    tests: ["  node --test -> pass  ", { command: "npm test", result: "pass" }],
+    filesChanged: ["src/a.ts", { path: "src/b.ts" }, " src/c.ts ", 7, null, "[object Object]"],
+    risks: "just one",
+    contractViolations: ["risks[7]: object"], // the model's own key is no diagnostic
+  });
+  assert.deepEqual(odd.tests, ["node --test -> pass", '{"command":"npm test","result":"pass"}']);
+  assert.deepEqual(odd.filesChanged, ["src/a.ts", "src/c.ts"]);
+  assert.deepEqual(odd.risks, ["just one"]);
+  assert.deepEqual(odd.contractViolations, [
+    "filesChanged[1]: object",
+    "filesChanged[3]: number",
+    "filesChanged[4]: null",
+    "filesChanged[5]: object-text",
+    "tests[1]: object",
+    "risks: string",
+  ]);
+  assert.equal(odd.status, "pr_opened", "the record does not change the status");
+
+  const clean = __test.normalizePatchResponse({ ...evidence, tests: ["t"], filesChanged: ["src/a.ts"], risks: [] });
+  assert.deepEqual([clean.tests, clean.filesChanged, clean.risks], [["t"], ["src/a.ts"], []]);
+  assert.equal("contractViolations" in clean, false);
+});
+
+test("fanout report: a writeSet keeps only its paths and the record names the entry (#2621 P6)", () => {
+  const response = (writeSets) => __test.normalizePatchResponse({
+    status: "done",
+    summary: "s",
+    tests: [{ command: "npm test" }],
+    subagentReport: {
+      count: writeSets.length,
+      entries: writeSets.map((writeSet, index) => ({ role: "implementer", id: `impl-${index}`, writeSet, status: "complete", output: "ok" })),
+    },
+  }, { fanout: true, runnerContext: true, maxSubagents: 3, maxOutputBytes: 1000, allowedRoles: new Set(["implementer"]) });
+
+  const odd = response([["src/a.ts", { path: "src/b.ts" }], "src/c.ts", [["src/d.ts"]]]);
+  assert.deepEqual(odd.subagentReport.entries.map((entry) => entry.writeSet), [["src/a.ts"], [], []]);
+  assert.deepEqual(odd.contractViolations, [
+    "subagentReport.entries[0].writeSet[1]: object",
+    "subagentReport.entries[1].writeSet: string",
+    "subagentReport.entries[2].writeSet[0]: array",
+    "tests[0]: object",
+  ]);
+  assert.equal("contractViolations" in odd.subagentReport, false, "one list, on the response");
+
+  const clean = response([["src/a.ts"], undefined]);
+  assert.deepEqual(clean.subagentReport.entries.map((entry) => entry.writeSet), [["src/a.ts"], []]);
+  assert.deepEqual(clean.contractViolations, ["tests[0]: object"]);
+});
+
+test("the bootstrap-leak guard reads the raw filesChanged, so an odd shape cannot hide a leaked file (#2621 P6)", () => {
+  const evidence = { status: "pr_opened", summary: "s", prUrl: "https://github.com/jinwon-int/example/pull/1" };
+  for (const filesChanged of [["src/x.mjs", "AGENTS.md"], "AGENTS.md", [["src/x.mjs", "docs/SOUL.md"]], [{ path: "AGENTS.md", status: "added" }], { "AGENTS.md": "modified" }]) {
+    assert.throws(
+      () => __test.normalizePatchResponse({ ...evidence, filesChanged }),
+      /patch blocked: bootstrap\/agent-context files reported as changed/,
+      JSON.stringify(filesChanged),
+    );
+  }
+  assert.deepEqual(__test.normalizePatchResponse({ ...evidence, filesChanged: "src/x.mjs" }).filesChanged, []);
 });
 
 test("PATCH mode runs claude in a fresh temp dir and removes it afterward (isolation)", () => {
@@ -1521,49 +1559,6 @@ test("SINGLE-SHOT with default A2A_CLAUDE_CODE_PATCH_MODE unset -> legacy agenti
 // Issue #1129 — process-tree timeout / session isolation tests
 // ---------------------------------------------------------------------------
 
-test("ANALYSIS intent timeout kills the whole child process group", () => {
-  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-tree-kill-"));
-  const fakeClaudePath = join(tempDir, "fake-claude.mjs");
-  const grandchildPidFile = join(tempDir, "grandchild.pid");
-  try {
-    writeStubClaude(fakeClaudePath, [
-      "import { spawn } from 'node:child_process';",
-      "import { writeFileSync } from 'node:fs';",
-      "const pidFile = process.env.GRANDCHILD_PID_FILE;",
-      "const gc = spawn('sh', ['-c', 'echo $$ > ' + pidFile + '; sleep 60'], { stdio: 'ignore' });",
-      "setTimeout(() => {}, 60000);",
-    ]);
-    // Use a short timeout (2s) to trigger the timeout path quickly.
-    const result = spawnSync(bridgePath, [
-      "agent",
-      "--local",
-      "--agent", "main",
-      "--session-id", "a2a-patch-tree-kill-analysis",
-      "--message", analysisMessage(),
-      "--model", "claude-code/default",
-      "--thinking", "low",
-      "--timeout", "2",
-      "--json",
-    ], {
-      encoding: "utf8",
-      env: { ...process.env, A2A_CLAUDE_CODE_BIN: fakeClaudePath, GRANDCHILD_PID_FILE: grandchildPidFile },
-    });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /timed out|timeout/i);
-    if (existsSync(grandchildPidFile)) {
-      const pid = Number(readFileSync(grandchildPidFile, "utf8").trim());
-      if (pid > 0) {
-        try {
-          process.kill(pid, 0);
-          assert.fail("grandchild survived the bridge timeout");
-        } catch { /* expected */ }
-      }
-    }
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
-});
-
 test("PATCH intent timeout kills the whole child process group", () => {
   // Tests the legacy agentic path (default without single-shot env).
   const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-legacy-tree-kill-"));
@@ -1595,16 +1590,46 @@ test("PATCH intent timeout kills the whole child process group", () => {
       env: { ...process.env, A2A_CLAUDE_CODE_BIN: fakeClaudePath, GRANDCHILD_PID_FILE: grandchildPidFile },
     });
     assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /timed out|timeout/i);
     if (existsSync(grandchildPidFile)) {
       const pid = Number(readFileSync(grandchildPidFile, "utf8").trim());
-      if (pid > 0) {
-        try {
-          process.kill(pid, 0);
-          assert.fail("grandchild survived the patch bridge timeout");
-        } catch { /* expected */ }
-      }
+      if (pid > 0) assert.ok(processEndsWithin(pid, 3000), "grandchild survived the patch bridge timeout");
     }
   } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("PATCH: a timed-out tree that ignores SIGTERM is gone when the bridge exits (#2679)", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-stubborn-tree-"));
+  const fakeClaudePath = join(tempDir, "fake-claude.mjs");
+  const grandchildPidFile = join(tempDir, "grandchild.pid");
+  let leader = 0;
+  try {
+    writeStubClaude(fakeClaudePath, [
+      "import { spawn } from 'node:child_process';",
+      "process.on('SIGTERM', () => {});",
+      "spawn('sh', ['-c', 'trap \"\" TERM; echo $PPID $$ > \"$GRANDCHILD_PID_FILE\"; while :; do sleep 1; done'], { stdio: 'ignore' });",
+      "setInterval(() => {}, 1000);",
+    ]);
+    const result = spawnSync(bridgePath, [
+      "agent", "--local", "--agent", "main",
+      "--session-id", "a2a-patch-stubborn-tree",
+      "--message", patchMessage(),
+      "--model", "claude-code/default", "--thinking", "low", "--timeout", "3", "--json",
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, A2A_CLAUDE_CODE_BIN: fakeClaudePath, GRANDCHILD_PID_FILE: grandchildPidFile },
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /spawn timed out after 3000 ms/);
+    const [group, pid] = readFileSync(grandchildPidFile, "utf8").trim().split(" ").map(Number);
+    leader = group;
+    assert.ok(leader > 0 && pid > 0, "the grandchild must have started");
+    assert.ok(processEndsWithin(pid, 500), `grandchild ${pid} outlived the patch bridge`);
+  } finally {
+    // A failing run must not leave the tree behind on the host.
+    if (leader > 0) try { process.kill(-leader, "SIGKILL"); } catch { /* already gone */ }
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
@@ -1777,26 +1802,13 @@ test("PATCH: informational flags --model claude-code/default stays ignored (prov
   }
 });
 
-test("ANALYSIS: A2A_CLAUDE_MODEL=sonnet alias -> spawned claude argv includes --model sonnet (#1508)", () => {
-  const tempDir = mkdtempSync(join(tmpdir(), "claude-analysis-model-env-"));
+test("PATCH: A2A_CLAUDE_MODEL=sonnet alias -> spawned claude argv includes --model sonnet (#1508)", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-model-alias-"));
   const fakeClaudePath = join(tempDir, "fake-claude.mjs");
   const argsCapturePath = join(tempDir, "claude-args.json");
   try {
-    writeStubClaude(fakeClaudePath, [
-      "import { writeFileSync } from 'node:fs';",
-      "const args = process.argv.slice(2);",
-      "writeFileSync(process.env.CAPTURE_ARGS_PATH, JSON.stringify(args));",
-      "const analysis = {",
-      "  status: 'done',",
-      "  summary: 'model alias passthrough analysis',",
-      "  findings: [],",
-      "  risks: [],",
-      "  recommendations: [],",
-      "  evidenceRefs: ['embedded:model-alias-test']",
-      "};",
-      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(analysis) }));",
-    ]);
-    const result = spawnSync(bridgePath, bridgeArgs(analysisMessage()), {
+    writeStubClaude(fakeClaudePath, modelCaptureStub());
+    const result = spawnSync(bridgePath, bridgeArgs(patchMessage()), {
       encoding: "utf8",
       env: {
         ...process.env,
@@ -1808,7 +1820,7 @@ test("ANALYSIS: A2A_CLAUDE_MODEL=sonnet alias -> spawned claude argv includes --
     assert.equal(result.status, 0, result.stderr);
     const args = JSON.parse(readFileSync(argsCapturePath, "utf8"));
     const modelIndex = args.indexOf("--model");
-    assert.notEqual(modelIndex, -1, "analysis claude argv must include --model for alias values");
+    assert.notEqual(modelIndex, -1, "claude argv must include --model for alias values");
     assert.equal(args[modelIndex + 1], "sonnet");
     const payload = JSON.parse(JSON.parse(result.stdout).payloads[0].text);
     assert.equal(payload.bridgeAdapter, "claude_code");
@@ -1821,18 +1833,18 @@ test("ANALYSIS: A2A_CLAUDE_MODEL=sonnet alias -> spawned claude argv includes --
   }
 });
 
-test("ANALYSIS: CLAUDE_CODE_EFFORT_LEVEL reaches the isolated Claude child", () => {
-  const tempDir = mkdtempSync(join(tmpdir(), "claude-analysis-effort-env-"));
+test("PATCH: CLAUDE_CODE_EFFORT_LEVEL reaches the isolated Claude child", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-effort-env-"));
   const fakeClaudePath = join(tempDir, "fake-claude.mjs");
   const effortCapturePath = join(tempDir, "claude-effort.txt");
   try {
     writeStubClaude(fakeClaudePath, [
       "import { writeFileSync } from 'node:fs';",
       "writeFileSync(process.env.CAPTURE_EFFORT_PATH, process.env.CLAUDE_CODE_EFFORT_LEVEL || '');",
-      "const analysis = { status: 'done', summary: 'effort passthrough', findings: [], risks: [], recommendations: [], evidenceRefs: [] };",
-      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(analysis) }));",
+      "const result = { status: 'pr_opened', summary: 'effort passthrough', prUrl: 'https://github.com/jinwon-int/example/pull/9' };",
+      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(result) }));",
     ]);
-    const result = spawnSync(bridgePath, bridgeArgs(analysisMessage()), {
+    const result = spawnSync(bridgePath, bridgeArgs(patchMessage()), {
       encoding: "utf8",
       env: {
         ...process.env,
@@ -2921,33 +2933,25 @@ test("--message-file: a >128 KiB PATCH assignment reaches claude on stdin, never
   }
 });
 
-test("--message-file: a >128 KiB ANALYSIS assignment reaches claude on stdin; small files keep argv", () => {
-  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-2314-analysis-"));
+test("--message-file: a small PATCH assignment keeps argv", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-2314-small-"));
   const fakeClaudePath = join(tempDir, "fake-claude.mjs");
   const recordPath = join(tempDir, "record.json");
   const messageFile = join(tempDir, "assignment.md");
   try {
     writeStubClaude(fakeClaudePath, promptRecordingClaude([
-      "const analysis = { status: 'done', summary: 'ok', findings: [], risks: [], recommendations: [], evidenceRefs: ['embedded:2314'] };",
-      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(analysis) }));",
+      "const result = { status: 'pr_opened', summary: 'ok', prUrl: 'https://github.com/jinwon-int/example/pull/7' };",
+      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(result) }));",
     ]));
-    const env = { ...process.env, A2A_CLAUDE_MODEL: "", A2A_CLAUDE_EFFORT: "", A2A_CLAUDE_CODE_BIN: fakeClaudePath, CAPTURE_RECORD_PATH: recordPath };
-
-    writeFileSync(messageFile, `${analysisMessage()}\nPADDING-2314 ${"y".repeat(200 * 1024)}`);
-    const large = spawnSync(bridgePath, bridgeArgsWithMessageFile(messageFile), { encoding: "utf8", env });
-    assert.equal(large.status, 0, large.stderr);
-    assert.equal(JSON.parse(JSON.parse(large.stdout).payloads[0]?.text).status, "done");
-    const largeRecord = JSON.parse(readFileSync(recordPath, "utf8"));
-    assert.equal(largeRecord.transport, "stdin");
-    assert.ok(largeRecord.promptHasPadding);
-    assert.ok(largeRecord.argvMaxBytes < 8 * 1024, `largest argv element ${largeRecord.argvMaxBytes}B`);
-
-    writeFileSync(messageFile, analysisMessage());
-    const small = spawnSync(bridgePath, bridgeArgsWithMessageFile(messageFile), { encoding: "utf8", env });
+    writeFileSync(messageFile, patchMessage());
+    const small = spawnSync(bridgePath, bridgeArgsWithMessageFile(messageFile), {
+      encoding: "utf8",
+      env: { ...process.env, A2A_CLAUDE_MODEL: "", A2A_CLAUDE_EFFORT: "", A2A_CLAUDE_CODE_BIN: fakeClaudePath, CAPTURE_RECORD_PATH: recordPath },
+    });
     assert.equal(small.status, 0, small.stderr);
-    const smallRecord = JSON.parse(readFileSync(recordPath, "utf8"));
-    assert.equal(smallRecord.transport, "argv");
-    assert.match(smallRecord.promptHead, /Claude Code CLI-backed A2A analysis bridge/);
+    const record = JSON.parse(readFileSync(recordPath, "utf8"));
+    assert.equal(record.transport, "argv");
+    assert.ok(record.hasPatchPreamble);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -2961,9 +2965,9 @@ test("--message-file is exclusive with --message and rejects unreadable or non-U
     writeStubClaude(fakeClaudePath, ["import { writeFileSync } from 'node:fs';", "writeFileSync(process.env.CALLED_PATH, '1');"]);
     const env = { ...process.env, A2A_CLAUDE_CODE_BIN: fakeClaudePath, CALLED_PATH: calledPath };
     const goodFile = join(tempDir, "ok.md");
-    writeFileSync(goodFile, analysisMessage());
+    writeFileSync(goodFile, patchMessage());
 
-    const both = spawnSync(bridgePath, [...bridgeArgs(analysisMessage()), "--message-file", goodFile], { encoding: "utf8", env });
+    const both = spawnSync(bridgePath, [...bridgeArgs(patchMessage()), "--message-file", goodFile], { encoding: "utf8", env });
     assert.equal(both.status, 1);
     assert.match(both.stderr, /mutually exclusive/);
 
@@ -2991,17 +2995,17 @@ test("--message-file is exclusive with --message and rejects unreadable or non-U
 });
 
 test("#2373 option 2: CLAUDE_CODE_OAUTH_TOKEN reaches the isolated Claude child and nothing else leaks with it", () => {
-  const tempDir = mkdtempSync(join(tmpdir(), "claude-analysis-oauth-env-"));
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-oauth-env-"));
   const fakeClaudePath = join(tempDir, "fake-claude.mjs");
   const capturePath = join(tempDir, "claude-env.json");
   try {
     writeStubClaude(fakeClaudePath, [
       "import { writeFileSync } from 'node:fs';",
       "writeFileSync(process.env.CAPTURE_ENV_PATH, JSON.stringify({ token: process.env.CLAUDE_CODE_OAUTH_TOKEN || '', leaked: process.env.A2A_TEST_NOT_ALLOWLISTED || '' }));",
-      "const analysis = { status: 'done', summary: 'oauth env passthrough', findings: [], risks: [], recommendations: [], evidenceRefs: [] };",
-      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(analysis) }));",
+      "const result = { status: 'pr_opened', summary: 'oauth env passthrough', prUrl: 'https://github.com/jinwon-int/example/pull/9' };",
+      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(result) }));",
     ]);
-    const result = spawnSync(bridgePath, bridgeArgs(analysisMessage()), {
+    const result = spawnSync(bridgePath, bridgeArgs(patchMessage()), {
       encoding: "utf8",
       env: {
         ...process.env,
@@ -3031,11 +3035,11 @@ test("a2a-nexus#2395: runner-set proxy env reaches the isolated Claude child; ot
       "import { writeFileSync } from 'node:fs';",
       `const keys = ${JSON.stringify(keys)};`,
       "writeFileSync(process.env.CAPTURE_ENV_PATH, JSON.stringify({ proxy: Object.fromEntries(keys.map((k) => [k, process.env[k] ?? null])), leaked: process.env.A2A_TEST_NOT_ALLOWLISTED || '' }));",
-      "const analysis = { status: 'done', summary: 'egress env passthrough', findings: [], risks: [], recommendations: [], evidenceRefs: [] };",
-      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(analysis) }));",
+      "const result = { status: 'pr_opened', summary: 'egress env passthrough', prUrl: 'https://github.com/jinwon-int/example/pull/9' };",
+      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(result) }));",
     ]);
     const proxyUrl = "http://run-1:TEST-ONLY-egress-token-0123456789abcdef@a2a-egress-proxy:3128";
-    const result = spawnSync(bridgePath, bridgeArgs(analysisMessage()), {
+    const result = spawnSync(bridgePath, bridgeArgs(patchMessage()), {
       encoding: "utf8",
       env: {
         ...process.env,
@@ -3259,29 +3263,6 @@ test("#2518 PATCH failure without a parseable envelope reports no telemetry line
   }
 });
 
-test("#2518 ANALYSIS intent on the patch bridge returns executionTelemetry in the response", () => {
-  const tempDir = mkdtempSync(join(tmpdir(), "claude-patch-usage-analysis-"));
-  const fakeClaudePath = join(tempDir, "fake-claude.mjs");
-  try {
-    writeStubClaude(fakeClaudePath, [
-      "const analysis = { status: 'done', summary: 's', findings: ['f'], risks: [], recommendations: [], evidenceRefs: ['embedded:x'] };",
-      `console.log(JSON.stringify({ type: 'result', subtype: 'success', num_turns: 2, total_cost_usd: 0.05, usage: ${JSON.stringify(PATCH_USAGE)}, result: JSON.stringify(analysis) }));`,
-    ]);
-    const result = spawnSync(bridgePath, bridgeArgs(analysisMessage()), {
-      encoding: "utf8",
-      env: { ...process.env, A2A_CLAUDE_MODEL: "", A2A_CLAUDE_EFFORT: "", A2A_CLAUDE_CODE_BIN: fakeClaudePath },
-    });
-    assert.equal(result.status, 0, result.stderr);
-    const payload = JSON.parse(JSON.parse(result.stdout).payloads[0].text);
-    assert.equal(payload.executionTelemetry.source, "claude_cli_envelope");
-    assert.equal(payload.executionTelemetry.costUsd, 0.05);
-    assert.equal(payload.executionTelemetry.inputTokens, 40);
-    assert.deepEqual(telemetryLine(result.stderr), payload.executionTelemetry);
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
-});
-
 function writeUsageRetryClaudeStub(path, firstDiff, secondDiff, callCountPath, secondCost) {
   const script = [
     "#!/usr/bin/env node",
@@ -3343,22 +3324,3 @@ for (const [label, secondCost, expectedCost] of [["both priced", 0.1, 0.30000000
     }
   });
 }
-
-test("patch bridge analysis mode keeps object list items and reports contractViolations (#2617)", () => {
-  const pickLists = (value) => Object.fromEntries(["findings", "risks", "recommendations", "evidenceRefs", "contractViolations"].map((key) => [key, value[key]]));
-  const result = __test.normalizeAnalysisResponse({ status: "done", summary: "s", ...{
-    findings: ["plain finding", { id: "F1", claim: "carrier drift", severity: "high" }],
-    risks: [{ risk: "lost evidence", likelihood: "low" }],
-    recommendations: ["  keep strings as they are  "],
-    evidenceRefs: ["docs/a.md:1", 42],
-    contractViolations: ["findings[7]: object"],
-  } });
-  assert.deepEqual(pickLists(result), {
-    findings: ["plain finding", '{"id":"F1","claim":"carrier drift","severity":"high"}'],
-    risks: ['{"risk":"lost evidence","likelihood":"low"}'],
-    recommendations: ["keep strings as they are"],
-    evidenceRefs: ["docs/a.md:1", "42"],
-    contractViolations: ["findings[1]: object", "risks[0]: object", "evidenceRefs[1]: number"],
-  });
-  assert.equal(result.status, "done");
-});

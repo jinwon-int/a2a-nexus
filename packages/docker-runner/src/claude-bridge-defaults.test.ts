@@ -76,11 +76,19 @@ test("the reader parses the current source bridge and agrees with the runner def
   const raw = readDefaultsFromFile(readFileSync(SOURCE_BRIDGE, "utf8"));
   const parsed = parseClaudeBridgeTurnDefaults(raw);
   assert.deepEqual(parsed, {
-    analysis: CLAUDE_TURN_BUDGET_DEFAULTS.analysis,
     "agentic-patch": CLAUDE_TURN_BUDGET_DEFAULTS.agenticPatch,
     "deterministic-single-shot": CLAUDE_TURN_BUDGET_DEFAULTS.deterministicSingleShot,
     "fanout-patch": CLAUDE_TURN_BUDGET_DEFAULTS.fanoutPatch,
   }, "runner CLAUDE_TURN_BUDGET_DEFAULTS must track the bridge source; update both together");
+  assert.equal(compareClaudeBridgeTurnDefaults(parsed, projectClaudeCodeTurnBudgets({})).status, "match");
+  // The raw text too: the parser skips modes it does not know, so a bridge that
+  // still had the analysis budget (#2621 P6 removed it) would match above.
+  assert.equal(raw, "agentic-patch:80,deterministic-single-shot:6,fanout-patch:40");
+});
+
+test("an image from before #2621 P6 still lists an analysis budget; it is ignored, not drift", () => {
+  const parsed = parseClaudeBridgeTurnDefaults("analysis:80,agentic-patch:80,deterministic-single-shot:6,fanout-patch:40");
+  assert.deepEqual(parsed, { "agentic-patch": 80, "deterministic-single-shot": 6, "fanout-patch": 40 });
   assert.equal(compareClaudeBridgeTurnDefaults(parsed, projectClaudeCodeTurnBudgets({})).status, "match");
 });
 
@@ -90,7 +98,6 @@ test("the reader parses the one-line literal of older images (cf2c218) and the c
   const comparison = compareClaudeBridgeTurnDefaults(parseClaudeBridgeTurnDefaults(raw), projectClaudeCodeTurnBudgets({}));
   assert.equal(comparison.status, "drift");
   assert.deepEqual(comparison.drift, [
-    { mode: "analysis", image: 10, runner: 80, effective: true },
     { mode: "agentic-patch", image: 40, runner: 80, effective: true },
   ]);
 });
@@ -101,17 +108,17 @@ test("explicit env overrides mask a drift: still reported, marked not effective"
     projectClaudeCodeTurnBudgets({ A2A_CLAUDE_CODE_MAX_TURNS: "80" }),
   );
   assert.equal(masked.status, "drift");
-  assert.deepEqual(masked.drift.map((entry) => [entry.mode, entry.effective]), [["analysis", false], ["agentic-patch", false]]);
+  assert.deepEqual(masked.drift.map((entry) => [entry.mode, entry.effective]), [["agentic-patch", false]]);
 });
 
 test("unreadable or garbage probe output is unknown, not a match", () => {
   assert.equal(parseClaudeBridgeTurnDefaults(undefined), null);
   assert.equal(parseClaudeBridgeTurnDefaults(""), null);
-  assert.equal(parseClaudeBridgeTurnDefaults("rm -rf /,unknown-mode:5,analysis:abc"), null);
+  assert.equal(parseClaudeBridgeTurnDefaults("rm -rf /,unknown-mode:5,agentic-patch:abc"), null);
   assert.equal(readDefaultsFromFile("export const nothing = 1;\n"), "");
   assert.equal(compareClaudeBridgeTurnDefaults(null, undefined).status, "unknown");
   // A missing mode in the image is drift, not silently ignored.
-  const partial = compareClaudeBridgeTurnDefaults(parseClaudeBridgeTurnDefaults("analysis:80,agentic-patch:80"), undefined);
+  const partial = compareClaudeBridgeTurnDefaults(parseClaudeBridgeTurnDefaults("agentic-patch:80"), undefined);
   assert.equal(partial.status, "drift");
   assert.deepEqual(partial.drift.map((entry) => [entry.mode, entry.image]), [["deterministic-single-shot", null], ["fanout-patch", null]]);
 });
@@ -126,14 +133,14 @@ test("doctor: githubPatch stays ok on drift; claudeBridgeDefaults warns with the
 
   const check = checkClaudeBridgeDefaults(config, githubPatch);
   assert.equal(check?.status, "warn");
-  assert.match(check!.message, /analysis image=10 runner=80, agentic-patch image=40 runner=80/);
+  assert.match(check!.message, /\(agentic-patch image=40 runner=80\)/);
   assert.match(check!.message, /tasks use the image values/);
 });
 
 test("doctor: matching defaults are ok; masked drift and unreadable defaults warn; non-claude profiles skip the check", () => {
   const matching = claudeConfig();
   const ok = checkClaudeBridgeDefaults(matching, checkGitHubPatchReadiness(matching, {
-    claudeCodeProfileProbe: probe("analysis:80,agentic-patch:80,deterministic-single-shot:6,fanout-patch:40"),
+    claudeCodeProfileProbe: probe("agentic-patch:80,deterministic-single-shot:6,fanout-patch:40"),
   }));
   assert.equal(ok?.status, "ok");
 

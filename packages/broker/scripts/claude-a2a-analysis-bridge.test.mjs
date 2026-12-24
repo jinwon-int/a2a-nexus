@@ -35,6 +35,18 @@ function sha256Prefix(text) {
   return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
 }
 
+// True once `pid` is gone or only a zombie. (An assert.fail inside the try that
+// expects process.kill to throw is swallowed, so the check must not do that.)
+function processEndsWithin(pid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+    if (!state || state.startsWith("Z")) return true;
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+}
+
 function signedSnapshotFixture(overrides = {}) {
   const content = overrides.content ?? "# signed Claude bridge source\nconst claudeSnapshotGrounding = true;\n";
   return {
@@ -507,19 +519,71 @@ test("timeout kills the whole child process group (grandchildren do not outlive 
     // If the grandchild wrote its PID, check that the process is dead.
     if (existsSync(grandchildPidFile)) {
       const pid = Number(readFileSync(grandchildPidFile, "utf8").trim());
-      if (pid > 0) {
-        // Signal 0 checks if the process exists (doesn't actually send a signal).
-        try {
-          process.kill(pid, 0);
-          assert.fail("grandchild process " + pid + " survived the bridge timeout — process tree not killed");
-        } catch {
-          // Expected: process does not exist (ESRCH).
-        }
-      }
+      if (pid > 0) assert.ok(processEndsWithin(pid, 3000), `grandchild process ${pid} survived the bridge timeout — process tree not killed`);
     }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+// A process tree that ignores SIGTERM: the direct child (which leads the group)
+// and a shell below it. The shell reports "<leader> <itself>".
+const STUBBORN_TREE = [
+  "import { spawn } from 'node:child_process';",
+  "process.on('SIGTERM', () => {});",
+  "spawn('sh', ['-c', 'trap \"\" TERM; echo $PPID $$ > \"$GRANDCHILD_PID_FILE\"; while :; do sleep 1; done'], { stdio: 'ignore' });",
+  "setInterval(() => {}, 1000);",
+];
+
+test("a timed-out tree that ignores SIGTERM is gone when the bridge exits (#2679)", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "claude-a2a-stubborn-tree-"));
+  const fakeClaudePath = join(tempDir, "fake-claude.mjs");
+  const grandchildPidFile = join(tempDir, "grandchild.pid");
+  let leader = 0;
+  try {
+    writeFileSync(fakeClaudePath, ["#!/usr/bin/env node", ...STUBBORN_TREE].join("\n"));
+    chmodSync(fakeClaudePath, 0o755);
+    const result = spawnSync(bridgePath, [
+      "agent", "--local", "--agent", "main",
+      "--session-id", "a2a-stubborn-tree-test",
+      "--message", "Payload JSON:\n" + JSON.stringify({ mode: "analysis-only", noLive: true }),
+      "--model", "claude-code/default", "--thinking", "low", "--timeout", "3", "--json",
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, A2A_CLAUDE_CODE_BIN: fakeClaudePath, GRANDCHILD_PID_FILE: grandchildPidFile },
+    });
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /spawn timed out after 3000 ms/);
+    const [group, pid] = readFileSync(grandchildPidFile, "utf8").trim().split(" ").map(Number);
+    leader = group;
+    assert.ok(leader > 0 && pid > 0, "the grandchild must have started");
+    // SIGKILL is already sent; the kernel only has to finish the exit.
+    assert.ok(processEndsWithin(pid, 500), `grandchild ${pid} outlived the bridge`);
+  } finally {
+    // A failing run must not leave the tree behind on the host.
+    if (leader > 0) try { process.kill(-leader, "SIGKILL"); } catch { /* already gone */ }
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("spawnWithProcessGroupKill waits for the group only as long as it needs to (#2679)", async () => {
+  const { spawnWithProcessGroupKill } = await import("./lib/claude-bridge-core.mjs");
+  const graceMs = 2000;
+  const timed = async (script) => {
+    const started = performance.now();
+    const child = await spawnWithProcessGroupKill("sh", ["-c", script], { env: process.env, timeout: 300 });
+    assert.match(child.error.message, /spawn timed out after 300 ms/);
+    assert.deepEqual([child.status, child.signal], [null, "SIGKILL"]);
+    return { ms: performance.now() - started, pid: Number(child.stdout.trim()) };
+  };
+
+  const obedient = await timed("echo $$; exec sleep 60");
+  assert.ok(obedient.ms < graceMs, `ended on SIGTERM but took ${Math.round(obedient.ms)} ms`);
+
+  const stubborn = await timed("trap '' TERM; echo $$; while :; do sleep 1; done");
+  assert.ok(stubborn.ms >= 300 + graceMs, `no grace: ${Math.round(stubborn.ms)} ms`);
+  assert.ok(processEndsWithin(stubborn.pid, 500), "the group was not killed before the promise settled");
 });
 
 test("session-scoped workspace uses session-id to isolate task sessions", () => {
@@ -1141,30 +1205,44 @@ test("#2621 P3 shared lib redactSecrets is the Claude bridges' rule", () => {
   assert.equal(analysis.fn(null), "");
 });
 
-// #2621 P5: the helpers both Claude bridges carried verbatim live in
+// #2621 P5/P6: the helpers both Claude bridges carried live in
 // lib/claude-bridge-core.mjs. A local copy in either bridge would shadow the
-// import and start to drift again, so none may come back. The lib keeps the
-// Claude safeText: undefined/null -> fallback, anything else String(value),
-// no trim.
-test("#2621 P5 Claude bridges import the shared core helpers and keep no local copy", async () => {
+// import and start to drift again, so none may come back. `stringText` is the
+// Claude reader (undefined/null -> fallback, anything else String(value), no
+// trim); the bridges import it as safeText.
+test("#2621 P5/P6 Claude bridges import the shared core helpers and keep no local copy", async () => {
   const core = await import("./lib/claude-bridge-core.mjs");
   const names = Object.keys(core);
-  assert.equal(names.length, 15, `shared core exports: ${names.join(", ")}`);
+  assert.equal(names.length, 17, `shared core exports: ${names.join(", ")}`);
   for (const file of ["./claude-a2a-analysis-bridge.mjs", "./claude-a2a-patch-bridge.mjs"]) {
     const source = readFileSync(new URL(file, import.meta.url), "utf8");
     const block = /^import \{([^}]*)\} from "\.\/lib\/claude-bridge-core\.mjs";$/m.exec(source);
     assert.ok(block, `${file}: imports lib/claude-bridge-core.mjs`);
-    for (const name of block[1].split(",").map((entry) => entry.trim()).filter(Boolean)) {
+    for (const entry of block[1].split(",").map((item) => item.trim()).filter(Boolean)) {
+      const [name, alias = name] = entry.split(" as ");
       assert.ok(names.includes(name), `${file}: imports unknown ${name}`);
+      assert.equal(alias, name === "stringText" ? "safeText" : name, `${file}: ${entry}`);
     }
-    for (const name of names) {
+    for (const name of [...names, "safeText"]) {
       assert.doesNotMatch(source, new RegExp(`\\b(?:function|const|let|var|class)\\s+${name}\\b`), `${file}: carries its own ${name}`);
     }
   }
-  assert.equal(core.safeText(undefined, "fallback"), "fallback");
-  assert.equal(core.safeText(null), "");
-  assert.equal(core.safeText(42), "42");
-  assert.equal(core.safeText("  padded  "), "  padded  ");
+  assert.equal(core.stringText(undefined, "fallback"), "fallback");
+  assert.equal(core.stringText(null), "");
+  assert.equal(core.stringText(42), "42");
+  assert.equal(core.stringText("  padded  "), "  padded  ");
+});
+
+test("#2621 P6 shared die: the caller's fallback, one redacted line, exit 1", () => {
+  const die = (args) => spawnSync(process.execPath, ["--input-type=module", "-e", `import { die } from ${JSON.stringify(new URL("./lib/claude-bridge-core.mjs", import.meta.url).href)}; die(${args});`], { encoding: "utf8" });
+  for (const [args, stderr] of [
+    ["undefined", "Claude Code bridge failed\n"],
+    ["undefined, 'Claude Code analysis bridge failed'", "Claude Code analysis bridge failed\n"],
+    ["'TOKEN=abc is wrong', 'unused'", "TOKEN=[redacted] is wrong\n"],
+  ]) {
+    const result = die(args);
+    assert.deepEqual([result.status, result.stdout, result.stderr], [1, "", stderr], args);
+  }
 });
 
 test("#2256 A4 bridge redaction keeps identifiers and digests, redacts secrets", () => {
@@ -1299,22 +1377,25 @@ test("Claude bridge passes the structured reviewLineage block through and allows
   }
 });
 
-function runStructuredBridge(prefix, analysis) {
+function spawnBridgeWithResult(prefix, resultText) {
   const tempDir = mkdtempSync(join(tmpdir(), prefix));
   try {
     const fakeClaudePath = stubClaude(tempDir, [
-      `const analysis = ${JSON.stringify(analysis)};`,
-      "console.log(JSON.stringify({ type: 'result', subtype: 'success', result: JSON.stringify(analysis) }));",
+      `console.log(JSON.stringify({ type: 'result', subtype: 'success', result: ${JSON.stringify(resultText)} }));`,
     ]);
-    const result = spawnSync(bridgePath, bridgeArgs("Payload JSON:\n" + JSON.stringify({ mode: "analysis-only", sourceOnly: true })), {
+    return spawnSync(bridgePath, bridgeArgs("Payload JSON:\n" + JSON.stringify({ mode: "analysis-only", sourceOnly: true })), {
       encoding: "utf8",
       env: { ...process.env, A2A_CLAUDE_MODEL: "", A2A_CLAUDE_EFFORT: "", A2A_CLAUDE_CODE_BIN: fakeClaudePath },
     });
-    assert.equal(result.status, 0, result.stderr);
-    return JSON.parse(JSON.parse(result.stdout).payloads[0].text);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+}
+
+function runStructuredBridge(prefix, analysis) {
+  const result = spawnBridgeWithResult(prefix, JSON.stringify(analysis));
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(JSON.parse(result.stdout).payloads[0].text);
 }
 
 const STRICT_ANALYSIS_BASE = { status: "done", summary: "1 of 2 keys failed", findings: ["term.sepsis drift"], risks: [], recommendations: [], evidenceRefs: ["terms/sepsis.json:3"] };
@@ -2111,6 +2192,62 @@ test("a non-array analysis list still fails the Claude bridge's schema check (#2
     assert.match(result.stderr, /invalid Claude analysis JSON schema|valid analysis JSON/i);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("status: done, blocked and the two older spellings of blocked, case ignored (#2621 P6)", () => {
+  for (const [status, expected] of [["done", "done"], [" Done ", "done"], ["BLOCKED", "blocked"], ["block", "blocked"], ["Source_Blocked", "blocked"]]) {
+    const payload = runStructuredBridge("claude-a2a-bridge-status-", { ...STRICT_ANALYSIS_BASE, status });
+    assert.equal(payload.status, expected, status);
+    assert.equal(payload.completion.marked, expected === "done", status);
+  }
+});
+
+test("an unknown or missing status ends the lane as schema_invalid and is never read as done (#2621 P6)", () => {
+  const { status: _status, ...withoutStatus } = STRICT_ANALYSIS_BASE;
+  const answers = [
+    ["completed", JSON.stringify({ ...withoutStatus, status: "completed" })],
+    ["undefined", JSON.stringify(withoutStatus)],
+    ["null", JSON.stringify({ ...withoutStatus, status: null })],
+    ["boolean", JSON.stringify({ ...withoutStatus, status: true })],
+    ["string", JSON.stringify({ ...withoutStatus, status: "done with every single check you asked for" })],
+    // Prose around the JSON used to reach the prose recovery, which says `done`.
+    ["undefined", `분석을 마쳤습니다. 결과는 아래와 같습니다.\n${JSON.stringify(withoutStatus)}`],
+    ["partial", `분석을 마쳤습니다. 결과는 아래와 같습니다.\n${JSON.stringify({ ...withoutStatus, status: "partial" })}`],
+  ];
+  for (const [label, resultText] of answers) {
+    const result = spawnBridgeWithResult("claude-a2a-bridge-bad-status-", resultText);
+    assert.equal(result.status, 1, resultText);
+    assert.equal(result.stdout, "", "no envelope: the lane must not look answered");
+    const record = bridgeFailureRecord(result.stderr);
+    assert.deepEqual([record.code, record.stage, record.failureShape], ["analysis_bridge_invalid_json", "normalize", "schema_invalid"]);
+    assert.equal(result.stderr.trimEnd().split("\n").at(-1), `invalid Claude analysis JSON schema: status must be done|blocked, got ${label}`);
+  }
+});
+
+test("the prose recovery never says done for an answer that states another status (#2621 P6)", () => {
+  const lead = "분석을 마쳤습니다. 근거가 부족해 결론을 내릴 수 없습니다.\n";
+  const short = { status: "blocked", summary: "근거 부족" };
+  const refused = [
+    JSON.stringify(short),
+    JSON.stringify({ ...STRICT_ANALYSIS_BASE, status: "blocked", evidenceRefs: undefined }),
+    JSON.stringify({ ...short, status: "partial" }),
+    JSON.stringify({ summary: "근거 부족", findings: ["a"] }),
+    JSON.stringify({ analysis: short }),
+    JSON.stringify(short).slice(0, -3),
+    `{"status":"done"} 가 아니라 ${JSON.stringify(short)}`,
+  ];
+  for (const answer of refused) {
+    const result = spawnBridgeWithResult("claude-a2a-bridge-prose-status-", lead + answer);
+    assert.equal(result.status, 1, answer);
+    assert.equal(result.stdout, "", answer);
+    assert.equal(bridgeFailureRecord(result.stderr).stage, "extract", answer);
+  }
+  // Still recovered: plain prose, one quoted key, and an answer that says done.
+  for (const answer of ["추가 근거가 필요합니다.", '핸들러는 {"status":"blocked"} 를 돌려줍니다.', JSON.stringify({ ...short, status: "Done" })]) {
+    const result = spawnBridgeWithResult("claude-a2a-bridge-prose-status-", lead + answer);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(JSON.parse(result.stdout).payloads[0].text).recoverySource, "claude_result_text", answer);
   }
 });
 

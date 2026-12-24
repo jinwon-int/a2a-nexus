@@ -669,6 +669,46 @@ With `--json`, the output has a `rounds` array. Each entry carries `roundId`,
 `subject`, `started`, and the fields a single run prints. The output for one
 manifest is unchanged.
 
+### Wait for the round and see where the time went
+
+`--wait` keeps the command running until every dispatched lane is settled, then
+prints the seconds spent per stage (#2669). It works with one or several manifests.
+
+```bash
+A2A_EDGE_SECRET=... npm run dispatch:round -- --manifest round.json \
+  --wait --tasks-dir ./private/round-out
+```
+
+| Column | From | To |
+|---|---|---|
+| before send | `defaults.payload.planDecidedAt` if set, else the manifest file's last write | task created |
+| queue | task created | claimed by the worker |
+| work | claimed | completed |
+| model | the model run inside `work`, as reported by the lane | |
+| detect | completed | seen by this command |
+
+`before send` covers everything between finishing the manifest and sending it, such
+as waiting for an approval. Copying the manifest without its timestamp resets it. A
+dash means the value is unknown, for example when two clocks disagree or a lane
+finished before the wait began.
+
+- It polls `GET /tasks/:id` every 5 seconds and changes nothing on the broker.
+- `blocked` counts as settled, because it waits for an operator. A lane that stays
+  unreadable for 5 minutes, or reports a status outside the known vocabulary three
+  times in a row, ends the wait for that lane.
+- `--wait-timeout-min` sets the limit (default 60, maximum 360). It only stops the
+  wait. The tasks keep running, and repeating the command resumes the wait.
+- It does not start waiting when the dispatch is incomplete.
+- At the end it says whether the round is **ready for a finalizer draft**: whether
+  `a2ad-finalizer-gate.mjs` would accept it once a draft cites the evidence. That is
+  not a verdict. Exit 0 needs every round to be ready.
+- `--tasks-dir` saves the full task records for the gate, readable by the owner
+  only. They contain prompts and results, so keep them private. The stage report
+  itself carries only ids, statuses, and durations.
+
+A round can take longer than one agent turn. Run the command detached and read its
+output, instead of holding the turn open.
+
 ## Safety
 
 This command creates broker tasks (the dispatch itself). It never deploys,
@@ -879,7 +919,7 @@ change (the only tightening: a `succeeded` lane whose own marker says
   output carries `contractViolations`, for example
   `["findings[1]: object", "evidenceRefs[3]: number"]`. The index is the
   position in the list the model returned. A list that is not an array at all
-  fails the Claude analysis and patch bridges' schema check
+  fails the Claude analysis bridge's schema check
   (`invalid Claude analysis JSON schema`, the lane fails); the Hermes, danso
   and piri bridges keep it as one item and record `risks: string`. A lane
   from a worker still on an older bridge build carries `"[object Object]"`
@@ -887,6 +927,31 @@ change (the only tightening: a `succeeded` lane whose own marker says
   is not changed and the finalizer gate does not read `contractViolations`
   yet: read the violations, check whether the lane message asked for objects,
   and decide whether the lane counts.
+- **Lane status (#2621).** An analysis answer says `"status": "done"` or
+  `"blocked"`; `block` and `source_blocked` are read as `blocked`, in any
+  letter case. With any other value (`failed`, `complete`, ...) or none, every
+  analysis bridge ends the lane as a schema violation
+  (`status must be done|blocked, got <value>`). If such a value still reaches
+  the task handler (the OpenClaw CLI hands over the model's answer unchecked),
+  the lane is `blocked` and `contractViolations` carries `status: <value>`. It
+  is never read as `done`.
+- **Patch result lists (#2621).** `tests` and `risks` of a patch result follow
+  the list rule above. `filesChanged` and a helper's `writeSet` are path lists:
+  an item that is not a string is left out, never turned into text, and
+  recorded, for example `filesChanged[0]: object` or
+  `subagentReport.entries[0].writeSet[1]: object`. Such an item can name a file
+  outside the lane's scope, so a lane whose scope is checked fails: a
+  `hybrid-subagent` lane with `hybrid_declared_scope_violation` (reason
+  `unreadable_path_entries`), an authorized fanout lane with
+  `subagent_report_write_set_unreadable`.
+- **Analysis needs an analysis bridge (#2621).** The Claude patch bridge no
+  longer answers analysis tasks. An analysis call of the task handler, or a
+  message without patch intent, fails with `patch_bridge_wrong_intent`. The
+  piri patch bridge checks only the message. A worker whose
+  analysis command resolves to a patch bridge (`OPENCLAW_BIN` is the last slot
+  the handler tries) reports `analysisReadyReason: handler_is_patch_bridge` and
+  does not advertise `canAnalyze`; set `A2A_OPENCLAW_ANALYSIS_BIN` or another
+  `*_ANALYSIS_BIN`.
 - **Diversity.** The gate's `diversity` block measures pairwise line Jaccard
   over `findings ∪ risks ∪ recommendations` (whitespace-normalized sets) of the
   lanes that counted toward quorum: `n`, `n_distinct`, `mean_line_jaccard`,

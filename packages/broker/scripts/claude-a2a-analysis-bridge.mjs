@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +11,8 @@ import {
 import {
   collectSourceCarrierItems,
   normalizeAnalysisLists,
+  normalizeAnalysisStatus,
+  rejectedValueLabel,
   sourceCarrierContent,
   sourceCarrierPath,
   sourceCarrierRepo,
@@ -29,18 +30,19 @@ import { truncateUtf8ToBytesSafe } from "./lib/utf8-byte-budget.mjs";
 import {
   childOutputExcerpt,
   collectClaudeTextPayloads,
+  die,
   extractBalancedJsonObjects,
   findAnalysisJson,
   firstSentence,
   hasExplicitAnalysisJsonShape,
   isProbablyClaudeErrorText,
-  killProcessGroup,
   parseArgs,
   parseJsonCandidate,
   positiveInteger,
   proseAnalysisFromClaudeText,
-  safeText,
   sanitizeSessionSegment,
+  spawnWithProcessGroupKill,
+  stringText as safeText,
 } from "./lib/claude-bridge-core.mjs";
 import { redactSecrets } from "./lib/secret-redaction.mjs";
 import {
@@ -58,74 +60,6 @@ import { analysisCompletionMarker, buildAnalysisHarness } from "./lib/analysis-h
 // so keep a hard ceiling below that boundary. The default matches the Piri
 // analysis bridge to keep broad-source comparisons symmetric.
 const DEFAULT_MAX_PROMPT_BYTES = 96 * 1024;
-
-// ---------------------------------------------------------------------------
-// Process-tree timeout / session-isolation hardening (issue #1129)
-// ---------------------------------------------------------------------------
-
-// Spawn a child with its own process group (detached) and a hard timeout.
-// When the timeout fires, the ENTIRE process group is killed — first SIGTERM
-// (2 s grace), then SIGKILL — so no orphaned grandchildren outlive the bridge.
-// Returns the same shape as spawnSync: { status, signal, stdout, stderr, error }.
-function spawnWithProcessGroupKill(bin, args, opts) {
-  const timeoutMs = opts.timeout;
-  // stdin is explicitly closed ("ignore"): no caller writes to it, and leaving
-  // it open as a never-written pipe makes Claude Code CLI stall ~3 s waiting
-  // for piped input and emit a "no stdin data received" warning on stderr that
-  // then masks the real failure output in error excerpts (#1337 ENV1 residual).
-  const child = spawn(bin, args, { ...opts, detached: true, timeout: undefined, stdio: ["ignore", "pipe", "pipe"] });
-
-  let stdout = "";
-  let stderr = "";
-  let killedByTimeout = false;
-  let timer = null;
-
-  return new Promise((resolve) => {
-    if (child.stdout) {
-      child.stdout.setEncoding("utf8");
-      child.stdout.on("data", (chunk) => {
-        if (stdout.length < (opts.maxBuffer ?? 8 * 1024 * 1024)) stdout += chunk;
-      });
-    }
-    if (child.stderr) {
-      child.stderr.setEncoding("utf8");
-      child.stderr.on("data", (chunk) => {
-        if (stderr.length < (opts.maxBuffer ?? 8 * 1024 * 1024)) stderr += chunk;
-      });
-    }
-
-    function finish(status, signal, error) {
-      if (timer) { clearTimeout(timer); timer = null; }
-      // If the child process group might still have survivors, nuke it.
-      if (child.pid && !killedByTimeout) {
-        killProcessGroup(child.pid, "SIGKILL");
-      }
-      resolve({ status: status ?? null, signal, stdout, stderr, error: error ?? null });
-    }
-
-    child.on("error", (err) => finish(null, null, err));
-    child.on("close", (code, sig) => {
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (killedByTimeout) {
-        // We already resolved inside the timeout handler.
-        return;
-      }
-      resolve({ status: code, signal: sig ?? null, stdout, stderr, error: null });
-    });
-
-    if (timeoutMs && timeoutMs > 0) {
-      timer = setTimeout(() => {
-        killedByTimeout = true;
-        if (child.pid) {
-          killProcessGroup(child.pid, "SIGTERM");
-          setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 2000);
-        }
-        // Don't wait for close; resolve immediately with a synthetic timeout error.
-        finish(null, "SIGKILL", new Error(`spawn timed out after ${timeoutMs} ms`));
-      }, timeoutMs);
-    }
-  });
-}
 
 const SAFE_CHILD_ENV_KEYS = new Set([
   "HOME",
@@ -197,6 +131,7 @@ const ANALYSIS_ALLOWED_TOOLS = CLAUDE_FINALIZER_ALLOWED_TOOLS;
 const ANALYSIS_DISALLOWED_TOOLS = CLAUDE_FINALIZER_DISALLOWED_TOOLS;
 const ANALYSIS_BRIDGE_CONTRACT_VERSION = "claude-a2a-analysis.v1";
 const BRIDGE_FILE = fileURLToPath(import.meta.url);
+const BRIDGE_FAILED_MESSAGE = "Claude Code analysis bridge failed";
 
 // ---------------------------------------------------------------------------
 // Structured invalid-JSON failure contract (issue #1725, finding 1)
@@ -266,7 +201,7 @@ function dieStructured(failure, env = process.env) {
   };
   const bounded = Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined));
   process.stderr.write(`${ANALYSIS_BRIDGE_ERROR_PREFIX}${JSON.stringify(bounded)}\n`);
-  die(failure.message);
+  die(failure.message, BRIDGE_FAILED_MESSAGE);
 }
 
 function buildReadOnlyClaudeArgs(prompt, maxTurns, flags = {}, env = process.env, laneSkillHint = null) {
@@ -281,11 +216,6 @@ function buildReadOnlyClaudeArgs(prompt, maxTurns, flags = {}, env = process.env
     // #2390: Skill is added only when the prompt names a lane skill.
     ...buildClaudeFinalizerToolArgs({ extraAllowedTools: laneSkillHint ? ["Skill"] : [] }),
   ];
-}
-
-function die(message) {
-  process.stderr.write(`${redactSecrets(safeText(message, "Claude Code analysis bridge failed"))}\n`);
-  process.exit(1);
 }
 
 function extractAnalysisJsonFromClaudeOutput(stdout, preparsedOuter) {
@@ -421,8 +351,14 @@ function normalizeResponse(parsed) {
       "invalid Claude analysis JSON schema",
     );
   }
-  const statusRaw = safeText(parsed.status, "done").toLowerCase();
-  const status = ["blocked", "block", "source_blocked"].includes(statusRaw) ? "blocked" : "done";
+  const status = normalizeAnalysisStatus(parsed.status);
+  if (!status) {
+    throw new AnalysisBridgeFailure(
+      "normalize",
+      "schema_invalid",
+      `invalid Claude analysis JSON schema: status must be done|blocked, got ${rejectedValueLabel(parsed.status)}`,
+    );
+  }
   const verdictRaw = safeText(parsed.verdict, "").toLowerCase();
   const verdict = ["pass", "passed", "approve", "approved"].includes(verdictRaw)
     ? "pass"
@@ -731,7 +667,7 @@ async function main() {
   try {
     payload = payloadWithRetrievalSnapshotSourceCarriers({ ...extractPayloadFromMessage(message), ...payloadFromStructuredEnv(process.env) }, process.env).payload;
   } catch (error) {
-    die(error.message);
+    die(error.message, BRIDGE_FAILED_MESSAGE);
   }
 
   // #2390: resolved once so the prompt line and the Skill allowance agree.
@@ -741,7 +677,7 @@ async function main() {
   try {
     claudeRun = await runClaude(prompt, flags, process.env, laneSkillHint);
   } catch (error) {
-    die(error.message);
+    die(error.message, BRIDGE_FAILED_MESSAGE);
   }
 
   let response;
@@ -778,7 +714,7 @@ async function main() {
     if (isCompactAnswerRequested(payload)) response.answerStyle = COMPACT_ANSWER_STYLE;
   } catch (error) {
     if (error instanceof AnalysisBridgeFailure) dieStructured(error, process.env);
-    die(error.message);
+    die(error.message, BRIDGE_FAILED_MESSAGE);
   }
 
   process.stdout.write(JSON.stringify({ payloads: [{ text: JSON.stringify(response) }] }));

@@ -916,7 +916,6 @@ lane is agentic. The budget resolution order is mode-specific:
 
 | Mode | Resolution order | Canonical default |
 |---|---|---:|
-| Analysis | `A2A_CLAUDE_CODE_ANALYSIS_MAX_TURNS`, legacy shared `A2A_CLAUDE_CODE_MAX_TURNS`, default | 80 |
 | Agentic patch | `A2A_CLAUDE_CODE_MAX_TURNS`, default | 80 |
 | Deterministic single-shot diff/apply | `A2A_CLAUDE_CODE_DETERMINISTIC_MAX_TURNS`, backward-compatible `A2A_CLAUDE_CODE_PATCH_MAX_TURNS`, default | 6 per Claude invocation |
 | Fanout patch | `A2A_CLAUDE_CODE_FANOUT_MAX_TURNS`, default, hard cap | 40, capped at 200 |

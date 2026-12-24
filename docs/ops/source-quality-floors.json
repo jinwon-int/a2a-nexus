@@ -37,15 +37,15 @@
     },
     "fileLineCeilings": {
       "newFileMax": 1500,
-      "measuredAt": "2026-12-17",
+      "measuredAt": "2026-12-22",
       "scope": "Tracked production code files (.ts/.mts/.cts/.mjs/.js/.cjs, no .d.ts) under packages/<pkg>/src, packages/<pkg>/scripts and scripts/, excluding the test, generated and archive buckets of classifyFile.",
       "definition": "A file may not exceed newFileMax lines unless it has a ceiling entry; a file with a ceiling entry may not grow past it. Entries exist only for files that predated this floor. Shrinking below a ceiling is reported, not failed; --lower-file-ceilings lowers ceilings to the measured counts and drops entries that are missing or within newFileMax. It never adds an entry or raises a ceiling. measuredAt is the UTC date of the last write that changed a ceiling.",
       "checker": "scripts/check-source-quality-floors.mjs",
       "note": "File-length floor for #2619 (parent #2618). The file-count budgets in check-script-budget.mjs make a new module expensive while growth of an existing one was free, so core/broker.ts regrew from 2,138 to 6,540 lines after #1289. Raise a ceiling only with a justification in the PR; prefer moving code into a module.",
       "ceilings": {
-        "packages/broker/scripts/a2a-task-handler.mjs": 3431,
+        "packages/broker/scripts/a2a-task-handler.mjs": 3415,
         "packages/broker/scripts/broker-comprehensive-diagnostics.mjs": 3263,
-        "packages/broker/scripts/claude-a2a-patch-bridge.mjs": 2759,
+        "packages/broker/scripts/claude-a2a-patch-bridge.mjs": 2513,
         "packages/broker/scripts/worker-artifact-rollout-guard.mjs": 1609,
         "packages/broker/src/a2a/json-rpc.ts": 1574,
         "packages/broker/src/client/broker-client.ts": 1520,
@@ -62,9 +62,9 @@
         "packages/broker/src/shared-state-serving-fence-v1.ts": 1857,
         "packages/broker/src/shared-state-sqlite-adapter-v1.ts": 3365,
         "packages/broker/src/shared-state-storage-contract-v1.ts": 2833,
-        "packages/docker-runner/src/config.ts": 2053,
-        "packages/docker-runner/src/ops.ts": 2742,
-        "packages/docker-runner/src/runner.ts": 2382,
+        "packages/docker-runner/src/config.ts": 2046,
+        "packages/docker-runner/src/ops.ts": 2741,
+        "packages/docker-runner/src/runner.ts": 2381,
         "packages/docker-runner/src/types.ts": 1859,
         "scripts/lib/task-assign-entrypoint.mjs": 1917
       }

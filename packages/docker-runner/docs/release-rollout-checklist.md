@@ -140,7 +140,11 @@ Excluded legacy target:
    ```
 
    The guard fails closed if any active worker is missing, reports a different runner artifact commit, lacks an artifact version or passing focused test result, lacks operator-visible terminal receipt evidence, allows provider-send-only ACK, or has stale-backlog terminal receipt evidence. Do not include tokens, private host paths, raw session dumps, live Telegram sends, or real terminal-outbox ACKs in the merged input.
-6. Roll out one active target at a time, starting with a non-critical worker when possible.
+6. Roll out one active target at a time, starting with a non-critical worker when possible. Build the worker
+   artifact, the docker-runner package and the runner image from the same commit, and never let a target run a newer
+   image than its worker artifact and docker-runner: replace those two first, switch `A2A_DOCKER_RUNNER_IMAGE` last,
+   and restart. Since #2621 P6 the bridge in the image leaves unreadable `writeSet` items out of a helper's report
+   and records them; an older docker-runner or worker ignores the record and would pass such a fanout lane.
 7. On each target, run `a2a-docker-runner doctor` and the deploy-marker doctor before sending real GitHub jobs:
 
    ```bash
@@ -252,6 +256,7 @@ Failure output is intentionally non-silent: each failed scenario includes the fa
 
 - Stop rollout immediately if CI, `doctor`, package bin smoke, or evidence reporting fails on any active target.
 - Revert the worker package/config on the affected target to the last known-good release or commit.
+- When the worker artifact or docker-runner goes back too, the image goes back with them, never later (step 6).
 - For a runner image rollback, restore the previous `A2A_DOCKER_RUNNER_IMAGE` from the env backup; `images`
   keeps that tag as the rollback by default (`--previous` in the #2655 rollout mode). If it was already removed,
   reload it (`docker load`) before the worker restart. On an egress node, recreate the proxy afterwards when idle

@@ -11,8 +11,11 @@ import { HERMES_FINALIZER_TOOLSETS } from "./finalizer-tool-policy.mjs";
 import {
   collectSourceCarrierItems,
   normalizeAnalysisLists,
+  normalizeAnalysisStatus,
   normalizeSourceCarrierFile,
+  rejectedValueLabel,
   sourceCarrierContent,
+  trimmedText as safeText,
 } from "./lib/source-carriers.mjs";
 import { payloadWithRetrievalSnapshotSourceCarriers } from "./lib/retrieval-snapshot-carriers.mjs";
 // #2303 item 5: content-free prompt/source byte counters for the telemetry.
@@ -33,7 +36,6 @@ import {
   parseRepoMap,
   promptViewTelemetry,
   resolveRepoRoot,
-  safeText,
   toArray,
   walkTree,
 } from "./lib/analysis-source-bundle.mjs";
@@ -492,8 +494,7 @@ function resolveHermesModelRequest(openClawModel, env) {
 function hasExplicitAnalysisJsonShape(parsed) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
   const record = parsed;
-  const status = safeText(record.status, "").toLowerCase();
-  if (!["done", "blocked", "block", "source_blocked"].includes(status)) return false;
+  if (!normalizeAnalysisStatus(record.status)) return false;
   if (!safeText(record.summary, "")) return false;
   for (const key of ["findings", "risks", "recommendations", "evidenceRefs"]) {
     if (!Array.isArray(record[key])) return false;
@@ -1008,8 +1009,8 @@ function normalizeResponse(parsed, diagnostics = {}) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Hermes response JSON must be an object");
   }
-  const statusRaw = safeText(parsed.status, "done").toLowerCase();
-  const status = ["blocked", "block", "source_blocked"].includes(statusRaw) ? "blocked" : "done";
+  const status = normalizeAnalysisStatus(parsed.status);
+  if (!status) throw new Error(`Hermes response status must be done|blocked, got ${rejectedValueLabel(parsed.status)}`);
   const recoverySource = normalizeRecoverySource(diagnostics.recoverySource);
   return {
     status,

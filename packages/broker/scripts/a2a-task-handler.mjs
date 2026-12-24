@@ -14,7 +14,14 @@ import {
   resolveWorkerModelInputs,
   resolveWorkerThinkingInput,
 } from "./worker-model-policy.mjs";
-import { normalizeAnalysisLists, sourceCarrierStats } from "./lib/source-carriers.mjs";
+import {
+  normalizeAnalysisLists,
+  normalizeAnalysisStatus,
+  normalizePatchLists,
+  rejectedValueLabel,
+  sourceCarrierStats,
+  trimmedText as safeText,
+} from "./lib/source-carriers.mjs";
 import { payloadWithRetrievalSnapshotSourceCarriers } from "./lib/retrieval-snapshot-carriers.mjs";
 import { normalizeAnalysisExecutionTelemetry, parseExecutionTelemetryLine } from "./lib/analysis-execution-telemetry.mjs";
 import { normalizeIssueLink, normalizePatchTitle } from "./lib/patch-pr-metadata.mjs";
@@ -55,10 +62,6 @@ export const BUILD_INFO = Object.freeze({
   credentialFree: true,
   hostNeutral: true,
 });
-
-function safeText(value, fallback = "") {
-  return typeof value === "string" && value.trim() ? value.trim() : fallback;
-}
 
 function taskPayload(task) {
   return task && typeof task.payload === "object" && !Array.isArray(task.payload) ? task.payload : {};
@@ -255,13 +258,25 @@ function hybridActualTouchedFiles(workDir) {
   return files;
 }
 
-function hybridWritePointPreflight(task, parsed) {
+function hybridWritePointPreflight(task, parsed, contractViolations = []) {
   if (!isHybridSubagentTask(task)) return undefined;
   const actual = hybridActualTouchedFiles(safeText(parsed?.workDir, ""));
-  if (actual === undefined) return undefined; // not git-inspectable — self-report readback still applies
   const declared = declaredScopePaths(task);
-  const decision = evaluateDeclaredWriteSetGate({ declaredWriteSet: declared, touchedFiles: actual });
-  if (decision.allowed) return undefined;
+  const decision = evaluateDeclaredWriteSetGate({ declaredWriteSet: declared, touchedFiles: actual ?? [] });
+  if (decision.allowed) {
+    // A path entry left out of the self-report (#2621 P6; "... N more" may hide
+    // one) can name a file outside the scope, and the readback does not list
+    // committed files. So the lane fails closed.
+    const leftOut = contractViolations.filter((entry) => /^(?:filesChanged|subagentReport\.|\.\.\.)/.test(entry));
+    if (!leftOut.length) return undefined;
+    return {
+      error: {
+        code: "hybrid_declared_scope_violation",
+        message: `hybrid-subagent runner evidence has path entries that are not strings, so its write scope cannot be checked: ${leftOut.slice(0, 5).join(", ")}`,
+        details: { executionMode: "hybrid-subagent", declaredScopePaths: declared, contractViolations: leftOut, reason: "unreadable_path_entries", buildInfo: BUILD_INFO },
+      },
+    };
+  }
   return {
     error: {
       code: "hybrid_declared_scope_writepoint_violation",
@@ -464,7 +479,7 @@ function buildRunnerTask(task, env = process.env) {
   }
 
   // Carry workerModel/workerThinking overrides from task payload to runner task
-  const { model: effectiveModel } = resolveWorkerModel(task, env);
+  const { model: effectiveModel } = resolveWorkerModel(task, env, { dockerLane: true });
   const { thinking: effectiveThinking } = resolveWorkerThinking(task, env);
   runnerTask.workerModel = effectiveModel;
   runnerTask.workerThinking = effectiveThinking;
@@ -533,7 +548,7 @@ const GITHUB_READ_ONLY_VALIDATION_MODES = new Set([
  * Returns { model, fromPayload } where fromPayload=true means the model
  * came from the task payload override.
  */
-function workerModelEnvCandidates(env = process.env) {
+function workerModelEnvCandidates(env = process.env, { dockerLane = false } = {}) {
   // Profile-aware priority order (#2155). The previous fixed list never
   // considered A2A_PIRI_MODEL and always led with A2A_CODEX_MODEL, so a
   // piri-profile node (see normalizedPatchCommandProfile) with a stale
@@ -545,11 +560,20 @@ function workerModelEnvCandidates(env = process.env) {
   // #2315: the danso docker patch lane leads with its own A2A_DANSO_MODEL the
   // same way; every other profile's order is unchanged.
   const patchProfile = normalizedPatchCommandProfile(env);
+  // #2677: a claude-code container gets no model but this one, and its bridge
+  // drops a non-Claude id, so a stale A2A_CODEX_MODEL made the CLI run without
+  // --model. The Claude model leads there, and in the other lanes only when the
+  // analysis bridge is declared Claude too: the codex analysis bridge takes the
+  // model resolved here over its own A2A_CODEX_MODEL.
+  const claudeLeads = patchProfile === "claude-code"
+    && (dockerLane || declaredAnalysisBridgeAdapter(env) === "claude_code");
   const laneCandidates = patchProfile === "piri"
     ? [env.A2A_PIRI_MODEL, env.A2A_CODEX_MODEL, env.A2A_CLAUDE_MODEL]
     : patchProfile === "danso"
       ? [env.A2A_DANSO_MODEL, env.A2A_CODEX_MODEL, env.A2A_CLAUDE_MODEL, env.A2A_PIRI_MODEL]
-      : [env.A2A_CODEX_MODEL, env.A2A_CLAUDE_MODEL, env.A2A_PIRI_MODEL];
+      : claudeLeads
+        ? [env.A2A_CLAUDE_MODEL, env.A2A_CODEX_MODEL, env.A2A_PIRI_MODEL]
+        : [env.A2A_CODEX_MODEL, env.A2A_CLAUDE_MODEL, env.A2A_PIRI_MODEL];
   return [
     ...laneCandidates,
     env.A2A_OPENCLAW_MODEL,
@@ -569,7 +593,7 @@ function isAllowedWorkerModelName(model) {
   return ALLOWED_WORKER_MODELS.includes(value) || ALLOWED_WORKER_MODELS.includes(canonicalizeWorkerModel(value));
 }
 
-function resolveWorkerModel(task, env = process.env) {
+function resolveWorkerModel(task, env = process.env, lane = {}) {
   const payload = taskPayload(task);
   const payloadModel = safeText(payload.workerModel, "");
   if (payloadModel) {
@@ -579,7 +603,7 @@ function resolveWorkerModel(task, env = process.env) {
   // If all configured env values are invalid, preserve the existing fallback
   // behavior by passing the first candidate through resolveWorkerModelInputs,
   // which defaults to DEFAULT_WORKER_MODEL for invalid env-only values.
-  const envCandidates = workerModelEnvCandidates(env);
+  const envCandidates = workerModelEnvCandidates(env, lane);
   const envModel = envCandidates.find(isAllowedWorkerModelName) || envCandidates[0] || "";
   return resolveWorkerModelInputs({ envModel });
 }
@@ -603,11 +627,13 @@ function normalizedPatchCommandProfile(env = process.env) {
   if (profile === "openclaw") return "openclaw";
   if (profile === "piri") return "piri";
   if (profile === "danso" || profile === "danso-cli") return "danso";
+  if (profile === "claude-code" || profile === "claude" || profile === "cccb") return "claude-code";
   const image = safeText(env.A2A_DOCKER_RUNNER_IMAGE, "").toLowerCase();
   if (image.includes("codex")) return "codex";
   if (image.includes("piri")) return "piri";
   if (image.includes("danso")) return "danso";
-  return image.includes("hermes") ? "hermes" : "";
+  if (image.includes("hermes")) return "hermes";
+  return /claude|cccb/.test(image) ? "claude-code" : "";
 }
 
 function workerModelProfileError(task, model, support, source = "effective") {
@@ -800,11 +826,6 @@ function normalizeAnalysisBridgeAdapter(value) {
   if (["hermes", "hermes-agent", "hermes-agent-source-only", "termux-hermes"].includes(adapter)) return "hermes";
   if (["openclaw", "openclaw-analysis"].includes(adapter)) return "openclaw";
   return "";
-}
-
-function normalizedBridgeAnalysisStatus(value) {
-  const status = safeText(value, "done").toLowerCase();
-  return ["blocked", "block", "source_blocked"].includes(status) ? "blocked" : "done";
 }
 
 function reviewPayload(task) {
@@ -1807,11 +1828,15 @@ function runOpenClawAnalysisBridgeOnce(task, env = process.env, sessionId) {
     };
   }
 
+  // #2621 P6: the bridges reject any other status, so one that arrives here comes
+  // from a bridge that does not follow the contract. It is never `done`.
+  const knownStatus = normalizeAnalysisStatus(response.status);
+  const status = knownStatus ?? "blocked";
   const responseRecovery = response.__a2aJsonRecovery;
   const recoveredProjection = response.sourceProjection && typeof response.sourceProjection === "object" && !Array.isArray(response.sourceProjection)
     ? response.sourceProjection
     : {};
-  if (responseRecovery?.lossy && normalizedBridgeAnalysisStatus(response.status) === "blocked" && safeText(recoveredProjection.quality, "") === "zero_files") {
+  if (responseRecovery?.lossy && status === "blocked" && safeText(recoveredProjection.quality, "") === "zero_files") {
     return {
       error: {
         code: "payload_recovery_lossy",
@@ -1827,7 +1852,6 @@ function runOpenClawAnalysisBridgeOnce(task, env = process.env, sessionId) {
     };
   }
 
-  const status = normalizedBridgeAnalysisStatus(response.status);
   const analysisSummary = safeText(response.summary, safeText(task.message, "analysis completed"));
   const postGithubComment = shouldPostAnalysisEvidenceComment(task, env);
   const bridgeTelemetry = analysisBridgeTelemetry(baseCommand, env);
@@ -1835,7 +1859,7 @@ function runOpenClawAnalysisBridgeOnce(task, env = process.env, sessionId) {
     analysisSummary,
     ...bridgeTelemetry,
     analysisStatus: status,
-    ...normalizeAnalysisLists(response, response.contractViolations),
+    ...normalizeAnalysisLists(response, response.contractViolations, knownStatus ? [] : [`status: ${rejectedValueLabel(response.status)}`]),
     // #2351: forwarded only for lineage-bound review lanes; the worker
     // producer validates it before anything reaches the lineage.
     ...(isLineageBoundReview(task) && response.reviewLineage && typeof response.reviewLineage === "object" && !Array.isArray(response.reviewLineage)
@@ -1914,6 +1938,7 @@ function runOpenClawAnalysisBridgeOnce(task, env = process.env, sessionId) {
         message: `analysis bridge blocked by source projection: ${projectionFailure.excerpt}`,
         details: {
           ...projectionFailure,
+          contractViolations: output.contractViolations,
           analysisKind: output.analysisKind,
           bridgeAdapter: output.bridgeAdapter,
           bridgeCommand: output.bridgeCommand,
@@ -2610,9 +2635,7 @@ function runOpenClawBridgeCore(task, env, spend) {
       issue: issue ? `#${issue}` : undefined,
       issueUrl,
       branch: safeText(response.branch, undefined),
-      tests: normalizeStringArray(response.tests),
-      filesChanged: normalizeStringArray(response.filesChanged),
-      risks: normalizeStringArray(response.risks),
+      ...normalizePatchLists(response, response.contractViolations),
       nodeId,
       taskId: safeText(task.id, undefined),
       effectiveModel,
@@ -2709,7 +2732,8 @@ function extractRunnerSubagentReport(parsed) {
     if (!text) return undefined;
     const payload = JSON.parse(text);
     const report = payload?.subagentReport;
-    return report && typeof report === "object" && !Array.isArray(report) ? report : undefined;
+    if (!report || typeof report !== "object" || Array.isArray(report)) return undefined;
+    return { ...report, contractViolations: payload.contractViolations };
   } catch {
     return undefined;
   }
@@ -2844,8 +2868,11 @@ function runDockerRunnerCore(task, env, spend) {
         artifacts: Array.isArray(parsed.artifacts) ? parsed.artifacts : [],
       },
     };
-    const subagentReport = extractRunnerSubagentReport(parsed);
-    if (subagentReport) output.subagentReport = subagentReport;
+    // #2621 P6: the bridge's records of writeSet items it left out travel with
+    // the report; they belong to this output's contractViolations.
+    const runnerReport = extractRunnerSubagentReport(parsed);
+    const { contractViolations: reportViolations, ...subagentReport } = runnerReport ?? {};
+    if (runnerReport) output.subagentReport = subagentReport;
 
     if (repo) output.repo = repo;
     if (issue) output.issue = issue;
@@ -2854,7 +2881,7 @@ function runDockerRunnerCore(task, env, spend) {
     output.taskId = safeText(task.id, undefined);
 
     // Record effective model/thinking for evidence
-    const { model: effectiveModel, fromPayload: modelFromPayload } = resolveWorkerModel(task, env);
+    const { model: effectiveModel, fromPayload: modelFromPayload } = resolveWorkerModel(task, env, { dockerLane: true });
     const { thinking: effectiveThinking, fromPayload: thinkingFromPayload } = resolveWorkerThinking(task, env);
     output.effectiveModel = effectiveModel;
     output.effectiveThinking = effectiveThinking;
@@ -2863,17 +2890,16 @@ function runDockerRunnerCore(task, env, spend) {
 
     const branch = safeText(parsed.branch, "");
     if (branch) output.branch = branch;
-    const tests = normalizeStringArray(parsed.tests);
+    const { tests, filesChanged, risks, contractViolations } = normalizePatchLists(parsed, [reportViolations, parsed.contractViolations].flat());
     if (tests.length) output.tests = tests;
-    const filesChanged = normalizeStringArray(parsed.filesChanged);
     if (filesChanged.length) output.filesChanged = filesChanged;
+    if (contractViolations) output.contractViolations = contractViolations;
     const hybridScopePreflight = hybridDeclaredScopePreflight(task, filesChanged);
     if (hybridScopePreflight) return hybridScopePreflight;
     // Defense-in-depth (#1376): independent git-worktree readback catches an
     // under-reporting runner that wrote out of scope but hid it in filesChanged.
-    const hybridWritePoint = hybridWritePointPreflight(task, parsed);
+    const hybridWritePoint = hybridWritePointPreflight(task, parsed, contractViolations);
     if (hybridWritePoint) return hybridWritePoint;
-    const risks = normalizeStringArray(parsed.risks);
     if (risks.length) output.risks = risks;
 
     // --- fail-closed OpenClaw runtime/bootstrap leak guard (issue #522) ---
