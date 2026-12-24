@@ -185,17 +185,22 @@ a stdio server running under the operator's own account.
 
 ## 5. Tool surface (v1)
 
-- One tool, working name `a2a_dispatch_analysis`. It sends a source-only
+- One tool, working name `a2a_dispatch_analysis`. It sends a read-only
   analysis request through `SendMessage` and always returns a
   `CreateTaskResult`. The tool's input is checked against the same lane and
   intent allowlist the operator's existing dispatch path uses. Patch,
   deploy, and approval intents are refused.
 - The dispatch sets `metadata.analysisMode: "analysis-only"` next to
   `metadata.intent: "analyze"`. The broker turns it into the fixed task
-  payload `{ mode: "analysis-only", sourceOnly: true, noLive: true }` when it
-  creates the task. The worker runs an analysis only when the payload names
-  one. Any other value, or the field on another intent, is refused with
-  `-32602`. No other metadata reaches the payload.
+  payload `{ mode: "analysis-only", noLive: true }` when it creates the task.
+  The worker runs an analysis only when the payload names one. Any other
+  value, or the field on another intent, is refused with `-32602`. No other
+  metadata reaches the payload.
+- The payload does not set `sourceOnly`. The tool attaches no source files,
+  and a broker with `A2A_TASK_READINESS_MODE=enforce` refuses a source-only
+  task without them (`source_projection_empty`). The prompt has to contain
+  everything the worker needs. A worker that finds too little there answers
+  `blocked`.
 - A worker without a configured analysis, or a broker that predates the
   field, only acknowledges the task (`evidenceClass: "generic_ack"`). The
   broker status is `succeeded`, but there is no answer, so the tool result is

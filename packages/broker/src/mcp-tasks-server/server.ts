@@ -3,7 +3,7 @@
  *
  * Transport-agnostic JSON-RPC handler for the `io.modelcontextprotocol/tasks`
  * extension (revision 2026-07-28). It exposes one tool that dispatches a
- * source-only analysis request through broker JSON-RPC `SendMessage` and
+ * read-only analysis request through broker JSON-RPC `SendMessage` and
  * always returns a task, plus `tasks/get`, `tasks/update`, and `tasks/cancel`
  * for tasks it created. Mapping comes from the facade contract v1
  * (`../a2a/mcp-tasks-facade.ts`) and is never re-derived here.
@@ -202,7 +202,7 @@ export class McpTasksServer {
   private dispatchToolDefinition(): Record<string, unknown> {
     return {
       name: DISPATCH_TOOL_NAME,
-      description: "Dispatch a source-only analysis request to an A2A worker. Always returns a task; poll it with tasks/get.",
+      description: "Dispatch a read-only analysis request to an A2A worker. The worker sees only the prompt text, so put everything it needs there. Always returns a task; poll it with tasks/get.",
       inputSchema: {
         type: "object",
         additionalProperties: false,

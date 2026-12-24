@@ -23,6 +23,11 @@ export const TASK_INTENTS: readonly A2AExchangeIntent[] = [
  * it. The value picks a fixed payload and is never copied through, so this
  * path cannot set any other payload field. An unknown value, or a mode on
  * another intent, is refused: dropping it would bring the empty result back.
+ *
+ * The payload does not say `sourceOnly`: that flag promises source files, a
+ * JSON-RPC message carries none, and a broker with task readiness `enforce`
+ * refuses such a task (`source_projection_empty`). The message text is the
+ * whole request.
  */
 export function analysisPayloadFromMetadata(metadata: Record<string, unknown>, intent: string): Record<string, unknown> | undefined {
   const requested = metadata.analysisMode;
@@ -33,5 +38,5 @@ export function analysisPayloadFromMetadata(metadata: Record<string, unknown>, i
   if (intent !== "analyze") {
     throw new BrokerError("bad_request", "metadata.analysisMode requires metadata.intent analyze");
   }
-  return { mode: "analysis-only", sourceOnly: true, noLive: true };
+  return { mode: "analysis-only", noLive: true };
 }
