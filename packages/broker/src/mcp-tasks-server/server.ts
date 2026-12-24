@@ -40,6 +40,9 @@ export const JSONRPC_INTERNAL_ERROR = -32603;
 /** MCP: Missing Required Client Capability. */
 export const MCP_MISSING_CLIENT_CAPABILITY = -32021;
 
+/** Fields MCP 2026-07-28 requires on cacheable results. Nothing here is worth caching: the lists are built per process. */
+const CACHEABLE_RESULT = { resultType: "complete", ttlMs: 0, cacheScope: "private" } as const;
+
 const PRIVILEGED_ROLES = new Set(["hub", "operator"]);
 const IDENTITY_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const NODE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -167,12 +170,18 @@ export class McpTasksServer {
           serverInfo: { name: MCP_TASKS_SERVER_NAME, version: this.serverVersion },
         };
       case "server/discover":
-        return { capabilities: this.capabilities(), serverInfo: { name: MCP_TASKS_SERVER_NAME, version: this.serverVersion } };
+        // Without supportedVersions a 2026-07-28 client drops to the legacy handshake and then refuses this server (#2591).
+        return {
+          ...CACHEABLE_RESULT,
+          supportedVersions: [MCP_PROTOCOL_VERSION],
+          capabilities: this.capabilities(),
+          serverInfo: { name: MCP_TASKS_SERVER_NAME, version: this.serverVersion },
+        };
       case "notifications/initialized":
       case "ping":
         return {};
       case "tools/list":
-        return { tools: [this.dispatchToolDefinition()] };
+        return { ...CACHEABLE_RESULT, tools: [this.dispatchToolDefinition()] };
       case "tools/call":
         return this.toolsCall(params);
       case "tasks/get":
