@@ -407,7 +407,8 @@ test("SendMessage rejects mismatched targetNodeId and assignedWorkerId by defaul
 
 test("#2591: SendMessage metadata.analysisMode sets one fixed analysis payload and nothing else", () => {
   const send = (metadata: Record<string, unknown>) => {
-    const broker = createBroker();
+    // The live setting: `enforce` refuses a source-only task without files, `warn` only logs it.
+    const broker = new InMemoryA2ABroker(undefined, undefined, { taskReadinessMode: "enforce" });
     registerWorker(broker, "worker-a");
     const response = executeA2AJsonRpc(
       {
@@ -427,10 +428,10 @@ test("#2591: SendMessage metadata.analysisMode sets one fixed analysis payload a
   };
 
   const marked = { intent: "analyze", analysisMode: "analysis-only" };
-  assert.deepEqual(payloadOf(marked), { mode: "analysis-only", sourceOnly: true, noLive: true });
+  assert.deepEqual(payloadOf(marked), { mode: "analysis-only", noLive: true });
   assert.deepEqual(
-    payloadOf({ ...marked, mode: "github-patch", payload: { repo: "x/y" }, repo: "x/y", noLive: false }),
-    { mode: "analysis-only", sourceOnly: true, noLive: true },
+    payloadOf({ ...marked, mode: "github-patch", payload: { repo: "x/y" }, repo: "x/y", sourceOnly: true, noLive: false }),
+    { mode: "analysis-only", noLive: true },
     "no other metadata reaches the payload",
   );
   assert.deepEqual(payloadOf({ intent: "analyze" }), payloadOf({ intent: "analyze", mode: "analysis-only" }), "an unmarked send is unchanged");

@@ -88,7 +88,7 @@ function brokerCall(broker: InMemoryA2ABroker, identity: BrokerIdentity, calls: 
 }
 
 function harness(options: { store?: CreatedTaskStore; call?: JsonRpcCall } = {}): Harness {
-  const broker = new InMemoryA2ABroker();
+  const broker = new InMemoryA2ABroker(undefined, undefined, { taskReadinessMode: "enforce" });
   registerWorker(broker, "worker-a");
   registerWorker(broker, "worker-b");
   const calls: string[] = [];
@@ -194,7 +194,7 @@ test("every task method requires the declared client capability (-32021)", async
 // Dispatch tool
 // ---------------------------------------------------------------------------
 
-test("tools/call always returns a CreateTaskResult for a broker-assigned UUID, as a source-only analysis", async () => {
+test("tools/call always returns a CreateTaskResult for a broker-assigned UUID, as a read-only analysis", async () => {
   const h = harness();
   const created = result(await h.rpc("tools/call", { ...CAPS, name: DISPATCH_TOOL_NAME, arguments: { prompt: "  why did CI fail  ", targetNodeId: "worker-a" } }));
   assert.equal(created.resultType, "task");
@@ -208,7 +208,7 @@ test("tools/call always returns a CreateTaskResult for a broker-assigned UUID, a
   assert.equal(record.requester.id, IDENTITY.id);
   assert.equal(record.targetNodeId, "worker-a");
   // #2591: without the mode the worker only acknowledges the task.
-  assert.deepEqual(record.payload, { mode: "analysis-only", sourceOnly: true, noLive: true });
+  assert.deepEqual(record.payload, { mode: "analysis-only", noLive: true });
   assert.deepEqual(h.calls, ["SendMessage"]);
 });
 
@@ -382,7 +382,7 @@ test("#2606: without a valid summary (older broker, extra keys) every wait fails
     ["summary with wrong state", (task) => { ((task.metadata as Record<string, unknown>).checkpoint as Record<string, unknown>).state = "paused"; }],
   ];
   for (const [label, rewrite] of rewrites) {
-    const broker = new InMemoryA2ABroker();
+    const broker = new InMemoryA2ABroker(undefined, undefined, { taskReadinessMode: "enforce" });
     registerWorker(broker, "worker-a");
     const calls: string[] = [];
     const server = new McpTasksServer({
@@ -404,7 +404,7 @@ test("#2606: without a valid summary (older broker, extra keys) every wait fails
 });
 
 test("#2606: even if a tampered summary claims a clarification, the broker refuses to clear an operator decision", async () => {
-  const broker = new InMemoryA2ABroker();
+  const broker = new InMemoryA2ABroker(undefined, undefined, { taskReadinessMode: "enforce" });
   registerWorker(broker, "worker-a");
   const calls: string[] = [];
   const logs: McpTasksLogEvent[] = [];
