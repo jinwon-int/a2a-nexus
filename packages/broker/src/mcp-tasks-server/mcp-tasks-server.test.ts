@@ -157,6 +157,18 @@ test("initialize and server/discover advertise the tasks extension; obsolete met
   }
 });
 
+test("server/discover and tools/list carry the fields MCP 2026-07-28 requires", async () => {
+  const h = harness();
+  // A client that finds no supportedVersions falls back to `initialize` with an older version and then refuses the server.
+  const discover = result<Record<string, unknown>>(await h.rpc("server/discover", {}));
+  assert.deepEqual(discover.supportedVersions, ["2026-07-28"]);
+  for (const answer of [discover, result<Record<string, unknown>>(await h.rpc("tools/list", {}))]) {
+    assert.equal(answer.resultType, "complete");
+    assert.equal(answer.ttlMs, 0);
+    assert.equal(answer.cacheScope, "private");
+  }
+});
+
 test("every task method requires the declared client capability (-32021)", async () => {
   const h = harness();
   const taskId = await h.dispatch();
