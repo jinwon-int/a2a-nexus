@@ -12,6 +12,7 @@ import {
   projectBrokerTaskForList,
 } from "./task-projection.js";
 import { matchDefaultAgentConvention } from "./default-agent-conventions.js";
+import { TASK_INTENTS, analysisPayloadFromMetadata } from "./task-request-metadata.js";
 import { isRecord } from "../core/value-guards.js";
 import { assertCanResolveCheckpoint } from "../core/execution/broker-task-checkpoint.js";
 import {
@@ -763,18 +764,7 @@ function parseListTaskFilters(params: unknown): TaskListFilters {
     status: optionalEnum(params.status, ["blocked", "queued", "claimed", "running", "succeeded", "failed", "canceled"]),
     targetNodeId: optionalString(params.targetNodeId),
     proposalId: optionalString(params.proposalId),
-    intent: optionalEnum(params.intent, [
-      "chat",
-      "analyze",
-      "verify",
-      "backfill",
-      "propose_patch",
-      "propose_params",
-      "validate_change",
-      "apply_local_change",
-      "promote_to_live",
-      "rollback_live",
-    ]),
+    intent: optionalEnum(params.intent, TASK_INTENTS),
     claimedBy: optionalString(params.claimedBy),
     assignedWorkerId: optionalString(params.assignedWorkerId),
   };
@@ -903,18 +893,8 @@ export function executeSendMessage(
     }
     exchangeId = referenced.exchangeId;
   }
-  const intent = optionalEnum(metadata.intent, [
-    "chat",
-    "analyze",
-    "verify",
-    "backfill",
-    "propose_patch",
-    "propose_params",
-    "validate_change",
-    "apply_local_change",
-    "promote_to_live",
-    "rollback_live",
-  ]) ?? "chat";
+  const intent = optionalEnum(metadata.intent, TASK_INTENTS) ?? "chat";
+  const analysisPayload = analysisPayloadFromMetadata(metadata, intent);
   const via = parseVia(metadata);
   assertConsistentAssignmentMetadata(metadata);
 
@@ -1026,6 +1006,7 @@ export function executeSendMessage(
     },
     assignedWorkerId: assignedWorker.nodeId,
     message: text,
+    ...(analysisPayload ? { payload: analysisPayload } : {}),
     via,
   });
   if (convention?.kind !== "direct-message") {

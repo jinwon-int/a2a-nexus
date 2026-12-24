@@ -190,6 +190,16 @@ a stdio server running under the operator's own account.
   `CreateTaskResult`. The tool's input is checked against the same lane and
   intent allowlist the operator's existing dispatch path uses. Patch,
   deploy, and approval intents are refused.
+- The dispatch sets `metadata.analysisMode: "analysis-only"` next to
+  `metadata.intent: "analyze"`. The broker turns it into the fixed task
+  payload `{ mode: "analysis-only", sourceOnly: true, noLive: true }` when it
+  creates the task. The worker runs an analysis only when the payload names
+  one. Any other value, or the field on another intent, is refused with
+  `-32602`. No other metadata reaches the payload.
+- A worker without a configured analysis, or a broker that predates the
+  field, only acknowledges the task (`evidenceClass: "generic_ack"`). The
+  broker status is `succeeded`, but there is no answer, so the tool result is
+  `isError: true` with the reason `worker:generic_ack`.
 - No tool reads or adopts an existing broker task. Tasks created outside
   this server stay with the existing `a2a-task-poll` path.
 - `statusMessage` stays closed-vocabulary, as in contract v0.

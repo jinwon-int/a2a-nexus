@@ -99,8 +99,9 @@ export class JsonRpcBrokerClient implements BrokerRpcClient {
   async dispatchAnalysis(request: DispatchRequest): Promise<SpecTask> {
     const result = await this.call("SendMessage", {
       message: { messageId: this.newMessageId(), role: "ROLE_USER", parts: [{ text: request.text }] },
-      // Source-only analysis only (design §5): the intent is fixed here, never taken from the tool input.
-      metadata: { targetNodeId: request.targetNodeId, intent: "analyze" },
+      // Source-only analysis only (design §5): intent and mode are fixed here, never taken from the tool input.
+      // Without the mode the worker acknowledges the task and runs nothing (#2591).
+      metadata: { targetNodeId: request.targetNodeId, intent: "analyze", analysisMode: "analysis-only" },
     });
     if (!isRecord(result) || !("task" in result)) throw new BrokerRpcError("broker did not create a task");
     return asSpecTask(result.task);
