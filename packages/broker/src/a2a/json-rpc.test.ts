@@ -405,6 +405,53 @@ test("SendMessage rejects mismatched targetNodeId and assignedWorkerId by defaul
   assert.match(result.error.message, /assignedWorkerId must match targetNodeId/);
 });
 
+test("#2591: SendMessage metadata.analysisMode sets one fixed analysis payload and nothing else", () => {
+  const send = (metadata: Record<string, unknown>) => {
+    const broker = createBroker();
+    registerWorker(broker, "worker-a");
+    const response = executeA2AJsonRpc(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "SendMessage",
+        params: { message: { parts: [{ text: "explain the failure" }] }, metadata: { targetNodeId: "worker-a", ...metadata } },
+      },
+      createJsonRpcOptions(broker),
+    );
+    return { broker, response };
+  };
+  const payloadOf = (metadata: Record<string, unknown>) => {
+    const { broker, response } = send(metadata);
+    assert.ok("result" in response, JSON.stringify(response));
+    return broker.getTask((response.result as { task: { id: string } }).task.id)!.payload;
+  };
+
+  const marked = { intent: "analyze", analysisMode: "analysis-only" };
+  assert.deepEqual(payloadOf(marked), { mode: "analysis-only", sourceOnly: true, noLive: true });
+  assert.deepEqual(
+    payloadOf({ ...marked, mode: "github-patch", payload: { repo: "x/y" }, repo: "x/y", noLive: false }),
+    { mode: "analysis-only", sourceOnly: true, noLive: true },
+    "no other metadata reaches the payload",
+  );
+  assert.deepEqual(payloadOf({ intent: "analyze" }), payloadOf({ intent: "analyze", mode: "analysis-only" }), "an unmarked send is unchanged");
+  assert.equal((payloadOf({ intent: "analyze" }) ?? {}).mode, undefined);
+
+  for (const refused of [
+    { intent: "analyze", analysisMode: "github-patch" },
+    { intent: "analyze", analysisMode: "" },
+    { intent: "analyze", analysisMode: null },
+    { intent: "analyze", analysisMode: { mode: "analysis-only" } },
+    { intent: "propose_patch", analysisMode: "analysis-only" },
+    { analysisMode: "analysis-only" },
+  ]) {
+    const { broker, response } = send(refused);
+    assert.ok("error" in response, JSON.stringify(refused));
+    assert.equal(response.error.code, -32602);
+    assert.match(response.error.message, /metadata\.analysisMode/);
+    assert.equal(broker.listTasks().length, 0, "a refused send creates no task");
+  }
+});
+
 // ───────────────────────────────────────────────────────────────────────────
 // JSON-RPC transport conformance (a2a-nexus#573 item 10)
 // ───────────────────────────────────────────────────────────────────────────

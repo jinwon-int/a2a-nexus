@@ -207,6 +207,8 @@ test("tools/call always returns a CreateTaskResult for a broker-assigned UUID, a
   assert.equal(record.intent, "analyze");
   assert.equal(record.requester.id, IDENTITY.id);
   assert.equal(record.targetNodeId, "worker-a");
+  // #2591: without the mode the worker only acknowledges the task.
+  assert.deepEqual(record.payload, { mode: "analysis-only", sourceOnly: true, noLive: true });
   assert.deepEqual(h.calls, ["SendMessage"]);
 });
 
@@ -281,6 +283,7 @@ test("every tasks/get is a fresh broker call (no cached read)", async () => {
   h.calls.length = 0;
   for (let i = 0; i < 3; i += 1) await h.rpc("tasks/get", { ...CAPS, taskId });
   assert.deepEqual(h.calls, ["GetTask", "GetTask", "GetTask"]);
+  assert.equal(result(await h.rpc("tasks/get", { ...CAPS, taskId })).resultType, "complete");
 });
 
 // ---------------------------------------------------------------------------
@@ -346,7 +349,7 @@ test("#2606: an accepted clarification is delivered on the task's context and th
   const key = clarificationKey(h, taskId);
   h.calls.length = 0;
   const answer = { [key]: { action: "accept", content: { text: "use the staging branch" } } };
-  assert.deepEqual(result(await h.rpc("tasks/update", { ...CAPS, taskId, inputResponses: answer })), {});
+  assert.deepEqual(result(await h.rpc("tasks/update", { ...CAPS, taskId, inputResponses: answer })), { resultType: "complete" });
   assert.deepEqual(h.calls, ["GetTask", "SendMessage"]);
   const record = h.broker.getTask(taskId)!;
   assert.equal(record.checkpoint, undefined, "the broker cleared the checkpoint");
@@ -367,7 +370,7 @@ test("#2606: an answer keyed to an earlier checkpoint is ignored and leaves the 
   h.broker.checkpointTask(taskId, "worker-a", { state: "awaiting_operator", decisionType: "ambiguous_scope", reason: "again" });
   assert.notEqual(clarificationKey(h, taskId), staleKey);
   const stale = { [staleKey]: { action: "accept", content: { text: "stale answer" } } };
-  assert.deepEqual(result(await h.rpc("tasks/update", { ...CAPS, taskId, inputResponses: stale })), {});
+  assert.deepEqual(result(await h.rpc("tasks/update", { ...CAPS, taskId, inputResponses: stale })), { resultType: "complete" });
   assert.equal(h.broker.getTask(taskId)!.checkpoint?.state, "awaiting_operator");
   assert.equal(h.logs.at(-1)?.reason, "unexpected_keys");
 });
@@ -449,7 +452,7 @@ test("tasks/update is acknowledged, ignored, and never moves an operator decisio
     null,
   ];
   for (const inputResponses of forged) {
-    assert.deepEqual(result(await h.rpc("tasks/update", { ...CAPS, taskId, inputResponses })), {});
+    assert.deepEqual(result(await h.rpc("tasks/update", { ...CAPS, taskId, inputResponses })), { resultType: "complete" });
   }
   const record = h.broker.getTask(taskId)!;
   assert.equal(record.checkpoint?.state, "awaiting_operator");
@@ -491,13 +494,43 @@ test("G1: a failed task is completed with isError and the closed-vocabulary reas
   assert.match(task.result.content[0]!.text, /^broker:failed/);
 });
 
+test("#2591: a task the worker only acknowledged is an error result, not an answer", async () => {
+  const ACK = "generic analyze task accepted by versioned A2A task handler";
+  const finish = async (outcome: Record<string, unknown>) => {
+    const h = harness();
+    const taskId = await h.dispatch();
+    h.broker.claimTask(taskId, "worker-a");
+    h.broker.startTask(taskId, "worker-a");
+    h.broker.completeTask(taskId, "worker-a", outcome as never);
+    return result<{ status: string; result: { isError: boolean; content: Array<{ text: string }> } }>(await h.rpc("tasks/get", { ...CAPS, taskId }));
+  };
+  for (const outcome of [
+    { summary: ACK, output: { evidenceClass: "generic_ack" } },
+    { summary: ACK },
+    { summary: "reworded", output: { evidenceClass: "generic_ack" } },
+  ]) {
+    const task = await finish(outcome);
+    assert.equal(task.status, "completed");
+    assert.equal(task.result.isError, true, JSON.stringify(outcome));
+    assert.match(task.result.content[0]!.text, /^worker:generic_ack\n/);
+  }
+  for (const outcome of [
+    { summary: `The log shows "${ACK}", so no lane ran.` },
+    { summary: "analysis bridge done: Q1 is 2026-07-28", output: { evidenceClass: "substantive" } },
+  ]) {
+    const task = await finish(outcome);
+    assert.equal(task.result.isError, false, JSON.stringify(outcome));
+    assert.ok(!task.result.content[0]!.text.includes("worker:generic_ack"));
+  }
+});
+
 test("tasks/cancel forwards CancelTask and is cooperative; a terminal task acknowledges again", async () => {
   const h = harness();
   const taskId = await h.dispatch();
-  assert.deepEqual(result(await h.rpc("tasks/cancel", { ...CAPS, taskId })), {});
+  assert.deepEqual(result(await h.rpc("tasks/cancel", { ...CAPS, taskId })), { resultType: "complete" });
   assert.equal(h.broker.getTask(taskId)!.status, "canceled");
   assert.equal(result(await h.rpc("tasks/get", { ...CAPS, taskId })).status, "cancelled");
-  assert.deepEqual(result(await h.rpc("tasks/cancel", { ...CAPS, taskId })), {});
+  assert.deepEqual(result(await h.rpc("tasks/cancel", { ...CAPS, taskId })), { resultType: "complete" });
   assert.deepEqual(h.logs.filter((e) => e.method === "tasks/cancel").map((e) => e.reason), ["cancel_forwarded", "already_terminal"]);
 });
 

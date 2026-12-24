@@ -109,6 +109,23 @@ export function capResultText(text: string, max = MCP_RESULT_TEXT_MAX_CHARS): st
   return `${text.slice(0, max)}\n[truncated: ${omitted} characters omitted]`;
 }
 
+/** Closed-vocabulary reason for a succeeded task whose worker only acknowledged it (#2591). */
+export const WORKER_ACK_ONLY_REASON = "worker:generic_ack";
+const GENERIC_ACK_TEXT = /^generic \S+ task accepted by versioned A2A task handler$/;
+
+/**
+ * True when the worker finished the task without running anything. The handler
+ * marks that result `evidenceClass: "generic_ack"`; the exact text covers a
+ * projection without the result object. Text around it does not count, so an
+ * analysis that quotes the sentence is still an answer.
+ */
+function isAckOnly(spec: SpecTask): boolean {
+  const output = (spec.metadata?.result as { output?: { evidenceClass?: unknown } } | null | undefined)?.output;
+  if (output?.evidenceClass === "generic_ack") return true;
+  const texts = textParts(spec.status.message?.parts);
+  return texts.length === 1 && GENERIC_ACK_TEXT.test(texts[0]!.trim());
+}
+
 export interface McpCallToolResult {
   content: Array<{ type: "text"; text: string }>;
   isError: boolean;
@@ -123,8 +140,10 @@ export interface McpCallToolResult {
 export function callToolResultForSpec(spec: SpecTask): McpCallToolResult | undefined {
   const outcome = mcpToolOutcomeForTask(facadeTaskFromSpec(spec));
   if (!outcome) return undefined;
+  const ackOnly = !outcome.isError && isAckOnly(spec);
   const sections: string[] = [];
   if (outcome.isError) sections.push(outcome.reason);
+  else if (ackOnly) sections.push(WORKER_ACK_ONLY_REASON, "The worker acknowledged the task but ran no analysis. There is no answer.");
   sections.push(...textParts(spec.status.message?.parts));
   for (const artifact of spec.artifacts ?? []) {
     const texts = textParts(artifact.parts);
@@ -132,5 +151,5 @@ export function callToolResultForSpec(spec: SpecTask): McpCallToolResult | undef
     else if (typeof artifact.artifactId === "string") sections.push(`[artifact ${artifact.artifactId}]`);
   }
   const text = capResultText(redactSecrets(sections.join("\n\n")));
-  return { content: [{ type: "text", text }], isError: outcome.isError };
+  return { content: [{ type: "text", text }], isError: outcome.isError || ackOnly };
 }

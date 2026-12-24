@@ -41,6 +41,9 @@ export const JSONRPC_INTERNAL_ERROR = -32603;
 export const MCP_MISSING_CLIENT_CAPABILITY = -32021;
 
 /** Fields MCP 2026-07-28 requires on cacheable results. Nothing here is worth caching: the lists are built per process. */
+/** The extension requires this on every tasks/get, tasks/update and tasks/cancel result; the last two carry nothing else. */
+const COMPLETE_RESULT = { resultType: "complete" } as const;
+
 const CACHEABLE_RESULT = { resultType: "complete", ttlMs: 0, cacheScope: "private" } as const;
 
 const PRIVILEGED_ROLES = new Set(["hub", "operator"]);
@@ -287,7 +290,7 @@ export class McpTasksServer {
     const taskId = this.requireOwnTaskId("tasks/get", params);
     const spec = await this.readTask("tasks/get", taskId);
     const task = this.project("tasks/get", spec);
-    const wire = wireTask(task);
+    const wire: Record<string, unknown> = { ...COMPLETE_RESULT, ...wireTask(task) };
     if (task.status === "completed") {
       const result = callToolResultForSpec(spec);
       if (result) wire.result = result;
@@ -309,7 +312,7 @@ export class McpTasksServer {
     if (!verdict.accepted) {
       // G3: acknowledged with an empty result and ignored; only the reason code is logged, never the payload.
       this.log({ method: "tasks/update", reason: verdict.reason });
-      return {};
+      return { ...COMPLETE_RESULT };
     }
     // #2606: deliver the answer to the outstanding clarification checkpoint on the task's own context.
     if (typeof spec.contextId !== "string" || !spec.contextId) {
@@ -323,7 +326,7 @@ export class McpTasksServer {
       throw new RpcError(JSONRPC_INTERNAL_ERROR, "broker did not accept the clarification");
     }
     this.log({ method: "tasks/update", reason: "clarification_delivered" });
-    return {};
+    return { ...COMPLETE_RESULT };
   }
 
   private async tasksCancel(params: unknown): Promise<unknown> {
@@ -342,6 +345,6 @@ export class McpTasksServer {
     }
     // Cooperative: the status becomes `cancelled` on a later tasks/get once the broker state changed.
     this.log({ method: "tasks/cancel", reason: outcome === "terminal" ? "already_terminal" : "cancel_forwarded" });
-    return {};
+    return { ...COMPLETE_RESULT };
   }
 }
