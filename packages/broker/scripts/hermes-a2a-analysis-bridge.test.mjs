@@ -1320,13 +1320,16 @@ test("Hermes A2A analysis bridge rejects generic JSON from failed Hermes", () =>
 // not split a surrogate pair (a lone half reaches stderr as U+FFFD).
 test("#2533 Hermes failure output cut never splits a surrogate pair", () => {
   const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  // #2621: a 24+ unit run of one letter reads as secret-like, so pad with
+  // "E E E…" (3999 units) to exercise the cut, not the redaction.
+  const filler = `${"E ".repeat(1999)}E`;
   const tempDir = mkdtempSync(join(tmpdir(), "hermes-a2a-bridge-utf16-cut-"));
   const fakeHermesPath = join(tempDir, "fake-hermes.mjs");
   try {
     writeFileSync(fakeHermesPath, [
       "#!/usr/bin/env node",
       // index 3999 is the high half of the emoji
-      `process.stderr.write(${JSON.stringify(`${"E".repeat(3999)}😀z`)});`,
+      `process.stderr.write(${JSON.stringify(`${filler}😀z`)});`,
       "process.exitCode = 1;",
       "",
     ].join("\n"));
@@ -1341,10 +1344,90 @@ test("#2533 Hermes failure output cut never splits a surrogate pair", () => {
     assert.equal(result.stderr.includes("\uFFFD"), false, "no replacement character from a split pair");
     assert.equal(LONE_SURROGATE.test(result.stderr), false);
     const line = result.stderr.split("\n").find((entry) => entry.startsWith("Hermes exited with 1"));
-    assert.equal(line, `Hermes exited with 1: ${"E".repeat(3999)}`, "backs off exactly the split pair");
+    assert.equal(line, `Hermes exited with 1: ${filler}`, "backs off exactly the split pair");
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+// #2621: runs the bridge with a fake hermes (and optionally a fake gh) that
+// writes the given text and exits 1 (hermes: `exitCode`). Every secret below is
+// made up.
+function runFailingHermes({ stderr = "", stdout = "", exitCode = 1, ghStderr } = {}) {
+  const tempDir = mkdtempSync(join(tmpdir(), "hermes-a2a-bridge-redaction-"));
+  const fakeCli = (name, err, out, code) => {
+    const path = join(tempDir, name);
+    writeFileSync(path, [
+      "#!/usr/bin/env node",
+      `process.stderr.write(${JSON.stringify(err)});`,
+      `process.stdout.write(${JSON.stringify(out)});`,
+      `process.exitCode = ${code};`,
+      "",
+    ].join("\n"));
+    chmodSync(path, 0o755);
+    return path;
+  };
+  try {
+    const payload = { mode: "analysis-only", noLive: true, sourceOnly: true };
+    const env = { ...process.env, HERMES_BIN: fakeCli("fake-hermes.mjs", stderr, stdout, exitCode) };
+    if (ghStderr !== undefined) {
+      Object.assign(payload, { prRepo: "jinwon-int/a2a-nexus", pr: 627 });
+      env.A2A_HERMES_ANALYSIS_GITHUB_PR_BIN = fakeCli("fake-gh.mjs", ghStderr, "", 1);
+    }
+    return spawnSync(process.execPath, openClawArgs(`Payload JSON:\n${JSON.stringify(payload)}`), { encoding: "utf8", env });
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+const FAKE_SECRETS = {
+  github: ["ghp", "A".repeat(36)].join("_"),
+  provider: ["sk", "proj", "x".repeat(24)].join("-"),
+  bot: "AAHdqTcvCH1vGW-JxfSeofSAs0K5PALDsaw",
+  // The two shapes only the bridge's own rules catch: a prefixed variable
+  // name and a Bearer value without an Authorization label.
+  prefixed: "short1value",
+  bearer: "abc123def",
+};
+const FAKE_LEAK = `provider said 401: token ${FAKE_SECRETS.github} key ${FAKE_SECRETS.provider} bot 123456789:${FAKE_SECRETS.bot} GH_TOKEN=${FAKE_SECRETS.prefixed} sent Bearer ${FAKE_SECRETS.bearer} end`;
+
+function assertNoFakeSecret(text) {
+  for (const [name, secret] of Object.entries(FAKE_SECRETS)) {
+    assert.equal(text.includes(secret), false, `leaked ${name}: ${text}`);
+  }
+}
+
+test("#2621 Hermes failure output is redacted before it is relayed (stderr, or stdout without stderr)", () => {
+  for (const streams of [{ stderr: FAKE_LEAK }, { stdout: FAKE_LEAK }]) {
+    const result = runFailingHermes(streams);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^Hermes exited with 1: provider said 401: token \[redacted-token\] key \[redacted-token\]/m);
+    assert.match(result.stderr, / end$/m, "the ordinary words around the secrets stay readable");
+    assertNoFakeSecret(result.stderr + result.stdout);
+  }
+});
+
+test("#2621 Hermes failure output is redacted before the 4000-unit cut, so no token head survives it", () => {
+  // The cut falls 14 units into the key; cutting first would leave
+  // "sk-proj-xxxxxx", which is too short for any rule to notice.
+  const result = runFailingHermes({ stderr: `${"E ".repeat(1993)}${FAKE_SECRETS.provider} tail` });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Hermes exited with 1: E E /);
+  assert.equal(result.stderr.includes("sk-"), false, result.stderr.slice(-80));
+});
+
+test("#2621 an invalid-JSON error that quotes the answer is redacted too", () => {
+  const result = runFailingHermes({ stdout: `{"status": GH_TOKEN=${FAKE_SECRETS.prefixed} ${FAKE_SECRETS.github}}`, exitCode: 0 });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /did not contain valid JSON: .*GH_TOKEN=\[redacted\]/);
+  assertNoFakeSecret(result.stderr + result.stdout);
+});
+
+test("#2621 a gh failure reason in the blocked response is redacted by the same rules", () => {
+  const result = runFailingHermes({ ghStderr: FAKE_LEAK });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /failed: provider said 401: token \[redacted-token\]/);
+  assertNoFakeSecret(result.stderr + result.stdout);
 });
 
 // #2533 review item 6: the "candidate was not valid JSON" detail quotes the

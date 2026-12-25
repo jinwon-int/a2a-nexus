@@ -18,6 +18,7 @@ import {
   trimmedText as safeText,
 } from "./lib/source-carriers.mjs";
 import { payloadWithRetrievalSnapshotSourceCarriers } from "./lib/retrieval-snapshot-carriers.mjs";
+import { redactSecrets } from "./lib/secret-redaction.mjs";
 // #2303 item 5: content-free prompt/source byte counters for the telemetry.
 // #2621 P4a: the payload/repo/path helpers below had the same bodies as the
 // lib's (indentation and comments aside), so they are imported. The bounded
@@ -61,8 +62,17 @@ const DEFAULT_MAX_PROMPT_BYTES = 96 * 1024;
 // that the warn-once dedupe would hide (#2531 review).
 const ENV_MAX_PROMPT_BYTES = "A2A_HERMES_ANALYSIS_MAX_PROMPT_BYTES";
 
+// #2621: the shared bridge rule (lib/secret-redaction.mjs), after the two
+// shapes it does not cover: a prefixed variable name (`GH_TOKEN=…`) and a
+// Bearer value without an Authorization label. Redact before truncating.
+function redactDiagnostics(text) {
+  return redactSecrets(String(text || "")
+    .replace(/(TOKEN|SECRET|PASSWORD|AUTHORIZATION)=[^\s]+/gi, "$1=[redacted]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, "Bearer [redacted]"));
+}
+
 function die(message, code = 1) {
-  console.error(message);
+  console.error(redactDiagnostics(message));
   process.exit(code);
 }
 
@@ -168,14 +178,9 @@ function normalizeGithubPrRef(payload) {
   return null;
 }
 
-function redactForDiagnostics(text) {
-  const redacted = String(text || "")
-    .replace(/(GH_TOKEN|GITHUB_TOKEN|TOKEN|SECRET|PASSWORD|AUTHORIZATION)=[^\s]+/gi, "$1=[REDACTED]")
-    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, "Bearer [REDACTED]")
-    .replace(/github_pat_[A-Za-z0-9_]+/g, "github_pat_[REDACTED]")
-    .replace(/ghp_[A-Za-z0-9_]+/g, "ghp_[REDACTED]");
+function ghDiagnostic(text) {
   // #2528 A4: never split a surrogate pair at the 1000-unit cap.
-  return truncateUtf16Safe(redacted, 1000);
+  return truncateUtf16Safe(redactDiagnostics(text), 1000);
 }
 
 function boundedTextFile(repo, path, content, maxBytes) {
@@ -202,9 +207,9 @@ function runBoundedGh(args, env, { timeoutMs, maxBytes }) {
     timeout: Math.max(1000, timeoutMs),
     killSignal: "SIGKILL",
   });
-  if (child.error) return { ok: false, reason: `gh spawn failed: ${redactForDiagnostics(child.error.message)}` };
+  if (child.error) return { ok: false, reason: `gh spawn failed: ${ghDiagnostic(child.error.message)}` };
   if (child.status !== 0) {
-    const detail = redactForDiagnostics(child.stderr || child.stdout || `exit ${child.status}`);
+    const detail = ghDiagnostic(child.stderr || child.stdout || `exit ${child.status}`);
     return { ok: false, reason: `gh ${args.slice(0, 3).join(" ")} failed: ${detail}` };
   }
   return { ok: true, stdout: String(child.stdout || "") };
@@ -998,7 +1003,7 @@ function runHermes(prompt, flags, env) {
     if (attempt < maxAttempts && isRecoverableHermesNoJsonAbort(child)) continue;
     break;
   }
-  const output = truncateUtf16Safe(safeText(lastChild?.stderr, lastChild?.stdout), 4000);
+  const output = truncateUtf16Safe(redactDiagnostics(safeText(lastChild?.stderr, lastChild?.stdout)), 4000);
   const signal = lastChild?.signal ? ` signal=${lastChild.signal}` : "";
   const error = new Error(`Hermes exited with ${lastChild?.status}${signal}: ${output}`);
   error.sessionIds = sessionIds;
